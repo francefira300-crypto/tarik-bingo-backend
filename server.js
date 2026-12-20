@@ -19,9 +19,8 @@ app.use(express.json());
 
 const bot = new TelegramBot(BOT_TOKEN, { polling: true });
 
-// In-memory store (for production, replace with PostgreSQL / SQLite / Redis)
-const users = new Map();       // userId -> { id, username, phone, joinedChannel, bonusClaimed, balanceEtb, owned: Set }
-const lockedCards = new Map(); // cardId -> { userId, roundId }
+const users = new Map();
+const lockedCards = new Map();
 let currentRound = 1;
 
 function getOrCreateUser(user) {
@@ -42,7 +41,6 @@ function getOrCreateUser(user) {
   return u;
 }
 
-// Verify Telegram Mini App initData signature
 function verifyInitData(initData) {
   if (!initData) return null;
   const params = new URLSearchParams(initData);
@@ -80,12 +78,12 @@ async function checkChannelMember(userId) {
   }
 }
 
-// Bot flow: /start -> Request contact -> Join Channel -> Verify -> 30 ETB bonus -> Play
+// Bot flow in English
 bot.onText(/\/start/, async (msg) => {
   const u = getOrCreateUser(msg.from);
   await bot.sendMessage(
     msg.chat.id,
-    "Baga nagaan dhuftan! Tarik Bingo (1–400) taphachuuf jalqaba lakkoofsa bilbilaa keessan ergaa.",
+    "Welcome to Tarik Bingo (1–400)! Please share your phone number first to continue.",
     {
       reply_markup: {
         keyboard: [[{ text: "📱 Share Contact", request_contact: true }]],
@@ -103,7 +101,7 @@ bot.on("contact", async (msg) => {
 
   await bot.sendMessage(
     msg.chat.id,
-    `Lakkoofsi galmaa'eera. Amma chaanaala keenya (${CHANNEL_USERNAME}) seeniitii "Verify & Claim 30 ETB" tuqaa.`,
+    `Phone number saved! Now join our channel (${CHANNEL_USERNAME}) and tap "Verify & Claim 30 ETB".`,
     {
       reply_markup: {
         inline_keyboard: [
@@ -122,7 +120,7 @@ bot.on("callback_query", async (query) => {
 
   if (!isMember) {
     await bot.answerCallbackQuery(query.id, {
-      text: "Dura chaanaala seenaa!",
+      text: "Please join the channel first!",
       show_alert: true,
     });
     return;
@@ -134,10 +132,10 @@ bot.on("callback_query", async (query) => {
     u.balanceEtb += 30;
   }
 
-  await bot.answerCallbackQuery(query.id, { text: "Mirkaneeffameera!" });
+  await bot.answerCallbackQuery(query.id, { text: "Verified!" });
   await bot.sendMessage(
     query.from.id,
-    `✅ Mirkanaa'eera! Balance: ${u.balanceEtb} ETB. Amma taphachuu dandeessu.`,
+    `✅ Verified! Balance: ${u.balanceEtb} ETB. You can start playing now.`,
     {
       reply_markup: {
         inline_keyboard: [[{ text: "🎮 Play Tarik Bingo", web_app: { url: WEBAPP_URL } }]],
@@ -146,7 +144,6 @@ bot.on("callback_query", async (query) => {
   );
 });
 
-// API: Session state
 app.post("/api/session", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
@@ -174,7 +171,6 @@ app.post("/api/session", async (req, res) => {
   });
 });
 
-// API: Buy cartella (1-400) with atomic lock
 app.post("/api/buy-cartella", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
@@ -183,13 +179,13 @@ app.post("/api/buy-cartella", async (req, res) => {
   const stake = 10;
 
   if (!Number.isInteger(cardId) || cardId < 1 || cardId > 400) {
-    return res.status(400).json({ error: "Cartella 1–400 gidduu ta'uu qaba" });
+    return res.status(400).json({ error: "Cartella must be between 1 and 400" });
   }
 
   const u = getOrCreateUser(tgUser);
   const isMember = await checkChannelMember(u.id);
   if (!isMember) {
-    return res.status(403).json({ error: "Chaanaala seenuun dirqama" });
+    return res.status(403).json({ error: "Please join the channel first" });
   }
 
   const existing = lockedCards.get(cardId);
@@ -197,11 +193,11 @@ app.post("/api/buy-cartella", async (req, res) => {
     if (existing.userId === u.id) {
       return res.json({ ok: true, balanceEtb: u.balanceEtb, owned: [...u.owned] });
     }
-    return res.status(409).json({ error: `Cartella #${cardId} nama biraatu biteera` });
+    return res.status(409).json({ error: `Cartella #${cardId} is already taken by another player` });
   }
 
   if (u.balanceEtb < stake) {
-    return res.status(400).json({ error: "Balance ETB hin gahu" });
+    return res.status(400).json({ error: "Insufficient ETB balance" });
   }
 
   u.balanceEtb -= stake;
