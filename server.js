@@ -4,9 +4,10 @@ const crypto = require("crypto");
 const TelegramBot = require("node-telegram-bot-api");
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
-const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@YourChannelUsername";
+const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@tar826dvnsk750";
 const WEBAPP_URL = process.env.WEBAPP_URL || "https://francefira300-crypto.github.io/Tarik-Bingo/";
 const PORT = process.env.PORT || 3000;
+const MIN_DEPOSIT_ETB = 50;
 
 const ADMIN_IDS = new Set(
   (process.env.ADMIN_IDS || "")
@@ -145,7 +146,6 @@ async function resolveDeposit(depId, action, adminId) {
   return { ok: true, message: `Rejected #${dep.id}.` };
 }
 
-// Bot flow in English
 bot.onText(/\/start/, async (msg) => {
   const u = getOrCreateUser(msg.from);
   const rows = [[{ text: "📱 Share Contact", request_contact: true }]];
@@ -172,10 +172,10 @@ bot.onText(/\/deposit(?:\s+(\d+)(?:\s+(.+))?)?/, async (msg, match) => {
   const amount = Number(match?.[1] || 0);
   const ref = (match?.[2] || "").trim();
 
-  if (!amount || amount < 10) {
+  if (!amount || amount < MIN_DEPOSIT_ETB) {
     return bot.sendMessage(
       msg.chat.id,
-      "Usage: /deposit <amount_etb> <tx_ref>\nExample: /deposit 100 CBE123456"
+      `Usage: /deposit <amount_etb> <tx_ref>\nMinimum deposit is ${MIN_DEPOSIT_ETB} ETB.\nExample: /deposit 100 CBE123456`
     );
   }
 
@@ -342,8 +342,8 @@ app.post("/api/deposit-request", async (req, res) => {
 
   const amountEtb = Number(req.body?.amountEtb || 0);
   const ref = String(req.body?.ref || "").trim().slice(0, 80);
-  if (!Number.isFinite(amountEtb) || amountEtb < 10) {
-    return res.status(400).json({ error: "Minimum deposit is 10 ETB" });
+  if (!Number.isFinite(amountEtb) || amountEtb < MIN_DEPOSIT_ETB) {
+    return res.status(400).json({ error: `Minimum deposit is ${MIN_DEPOSIT_ETB} ETB` });
   }
 
   const u = getOrCreateUser(tgUser);
