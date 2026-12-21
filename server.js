@@ -8,6 +8,13 @@ const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@YourChannelUsername";
 const WEBAPP_URL = process.env.WEBAPP_URL || "https://francefira300-crypto.github.io/Tarik-Bingo/";
 const PORT = process.env.PORT || 3000;
 
+const ADMIN_IDS = new Set(
+  (process.env.ADMIN_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
 if (!BOT_TOKEN) {
   console.error("BOT_TOKEN missing in environment variables");
   process.exit(1);
@@ -21,7 +28,13 @@ const bot = new TelegramBot(BOT_TOKEN, { polling: true });
 
 const users = new Map();
 const lockedCards = new Map();
+const deposits = new Map();
+let nextDepositId = 1;
 let currentRound = 1;
+
+function isAdmin(userId) {
+  return ADMIN_IDS.has(String(userId));
+}
 
 function getOrCreateUser(user) {
   const id = String(user.id);
@@ -78,21 +91,153 @@ async function checkChannelMember(userId) {
   }
 }
 
+async function notifyAdminsNewDeposit(dep, user) {
+  if (!ADMIN_IDS.size) return;
+  const text =
+    `💳 New Deposit Request #${dep.id}\n` +
+    `User: ${user.username ? "@" + user.username : user.id} (ID: ${user.id})\n` +
+    `Amount: ${dep.amountEtb} ETB\n` +
+    `Reference: ${dep.ref || "N/A"}`;
+
+  for (const adminId of ADMIN_IDS) {
+    try {
+      await bot.sendMessage(adminId, text, {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "✅ Approve", callback_data: `dep_approve_${dep.id}` },
+              { text: "❌ Reject", callback_data: `dep_reject_${dep.id}` },
+            ],
+          ],
+        },
+      });
+    } catch {}
+  }
+}
+
+async function resolveDeposit(depId, action, adminId) {
+  const dep = deposits.get(Number(depId));
+  if (!dep) return { ok: false, message: "Deposit not found." };
+  if (dep.status !== "pending") {
+    return { ok: false, message: `Deposit #${dep.id} is already ${dep.status}.` };
+  }
+
+  const u = users.get(String(dep.userId));
+  if (!u) return { ok: false, message: "User not found." };
+
+  if (action === "approve") {
+    dep.status = "approved";
+    dep.reviewedBy = String(adminId);
+    u.balanceEtb += Number(dep.amountEtb);
+    await bot.sendMessage(
+      u.id,
+      `✅ Your deposit #${dep.id} (${dep.amountEtb} ETB) has been approved! New balance: ${u.balanceEtb} ETB.`
+    ).catch(() => {});
+    return { ok: true, message: `Approved #${dep.id} (+${dep.amountEtb} ETB).` };
+  }
+
+  dep.status = "rejected";
+  dep.reviewedBy = String(adminId);
+  await bot.sendMessage(
+    u.id,
+    `❌ Your deposit #${dep.id} (${dep.amountEtb} ETB) was rejected. Contact admin if needed.`
+  ).catch(() => {});
+  return { ok: true, message: `Rejected #${dep.id}.` };
+}
+
 // Bot flow in English
 bot.onText(/\/start/, async (msg) => {
   const u = getOrCreateUser(msg.from);
+  const rows = [[{ text: "📱 Share Contact", request_contact: true }]];
+  if (isAdmin(msg.from.id)) {
+    rows.push([{ text: "🛡️ Admin Panel" }]);
+  }
+
   await bot.sendMessage(
     msg.chat.id,
     "Welcome to Tarik Bingo (1–400)! Please share your phone number first to continue.",
     {
       reply_markup: {
-        keyboard: [[{ text: "📱 Share Contact", request_contact: true }]],
+        keyboard: rows,
         resize_keyboard: true,
         one_time_keyboard: true,
       },
     }
   );
   if (!u.username) u.username = msg.from.username || "";
+});
+
+bot.onText(/\/deposit(?:\s+(\d+)(?:\s+(.+))?)?/, async (msg, match) => {
+  const u = getOrCreateUser(msg.from);
+  const amount = Number(match?.[1] || 0);
+  const ref = (match?.[2] || "").trim();
+
+  if (!amount || amount < 10) {
+    return bot.sendMessage(
+      msg.chat.id,
+      "Usage: /deposit <amount_etb> <tx_ref>\nExample: /deposit 100 CBE123456"
+    );
+  }
+
+  const dep = {
+    id: nextDepositId++,
+    userId: u.id,
+    amountEtb: amount,
+    ref,
+    status: "pending",
+    createdAt: Date.now(),
+  };
+  deposits.set(dep.id, dep);
+
+  await bot.sendMessage(
+    msg.chat.id,
+    `⏳ Deposit request #${dep.id} (${amount} ETB) submitted. Waiting for admin approval.`
+  );
+  await notifyAdminsNewDeposit(dep, u);
+});
+
+bot.onText(/^🛡️ Admin Panel$|\/admin/, async (msg) => {
+  if (!isAdmin(msg.from.id)) {
+    return bot.sendMessage(msg.chat.id, "Access denied. Admin only.");
+  }
+
+  const pending = [...deposits.values()].filter((d) => d.status === "pending");
+  if (!pending.length) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `🛡️ Admin Panel\nPending deposits: 0\nTotal users: ${users.size}\nCurrent round: ${currentRound}`
+    );
+  }
+
+  for (const dep of pending.slice(0, 10)) {
+    const u = users.get(String(dep.userId));
+    await bot.sendMessage(
+      msg.chat.id,
+      `⏳ Pending #${dep.id} | User: ${u?.username ? "@" + u.username : dep.userId} | ${dep.amountEtb} ETB | Ref: ${dep.ref || "N/A"}`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "✅ Approve", callback_data: `dep_approve_${dep.id}` },
+              { text: "❌ Reject", callback_data: `dep_reject_${dep.id}` },
+            ],
+          ],
+        },
+      }
+    );
+  }
+});
+
+bot.onText(/\/approve\s+(\d+)/, async (msg, match) => {
+  if (!isAdmin(msg.from.id)) return bot.sendMessage(msg.chat.id, "Admin only.");
+  const res = await resolveDeposit(Number(match[1]), "approve", msg.from.id);
+  await bot.sendMessage(msg.chat.id, res.message);
+});
+
+bot.onText(/\/reject\s+(\d+)/, async (msg, match) => {
+  if (!isAdmin(msg.from.id)) return bot.sendMessage(msg.chat.id, "Admin only.");
+  const res = await resolveDeposit(Number(match[1]), "reject", msg.from.id);
+  await bot.sendMessage(msg.chat.id, res.message);
 });
 
 bot.on("contact", async (msg) => {
@@ -114,7 +259,26 @@ bot.on("contact", async (msg) => {
 });
 
 bot.on("callback_query", async (query) => {
-  if (query.data !== "verify_bonus") return;
+  const data = query.data || "";
+
+  if (data.startsWith("dep_approve_") || data.startsWith("dep_reject_")) {
+    if (!isAdmin(query.from.id)) {
+      return bot.answerCallbackQuery(query.id, { text: "Admin only!", show_alert: true });
+    }
+    const isApprove = data.startsWith("dep_approve_");
+    const depId = Number(data.replace(isApprove ? "dep_approve_" : "dep_reject_", ""));
+    const res = await resolveDeposit(depId, isApprove ? "approve" : "reject", query.from.id);
+    await bot.answerCallbackQuery(query.id, { text: res.message, show_alert: !res.ok });
+    if (res.ok && query.message) {
+      await bot.editMessageText(`${query.message.text}\n\nStatus: ${res.message}`, {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (data !== "verify_bonus") return;
   const u = getOrCreateUser(query.from);
   const isMember = await checkChannelMember(u.id);
 
@@ -158,6 +322,7 @@ app.post("/api/session", async (req, res) => {
 
   res.json({
     roundId: currentRound,
+    isAdmin: isAdmin(u.id),
     user: {
       id: u.id,
       username: u.username,
@@ -169,6 +334,52 @@ app.post("/api/session", async (req, res) => {
     },
     locked,
   });
+});
+
+app.post("/api/deposit-request", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+
+  const amountEtb = Number(req.body?.amountEtb || 0);
+  const ref = String(req.body?.ref || "").trim().slice(0, 80);
+  if (!Number.isFinite(amountEtb) || amountEtb < 10) {
+    return res.status(400).json({ error: "Minimum deposit is 10 ETB" });
+  }
+
+  const u = getOrCreateUser(tgUser);
+  const dep = {
+    id: nextDepositId++,
+    userId: u.id,
+    amountEtb,
+    ref,
+    status: "pending",
+    createdAt: Date.now(),
+  };
+  deposits.set(dep.id, dep);
+
+  await notifyAdminsNewDeposit(dep, u);
+  res.json({ ok: true, deposit: dep });
+});
+
+app.get("/api/admin/deposits", (req, res) => {
+  const tgUser = verifyInitData(req.headers["x-init-data"]);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+  if (!isAdmin(tgUser.id)) return res.status(403).json({ error: "Admin only" });
+
+  const list = [...deposits.values()].sort((a, b) => b.id - a.id);
+  res.json({ deposits: list });
+});
+
+app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+  if (!isAdmin(tgUser.id)) return res.status(403).json({ error: "Admin only" });
+
+  const action = req.body?.action === "approve" ? "approve" : "reject";
+  const result = await resolveDeposit(Number(req.params.id), action, tgUser.id);
+  if (!result.ok) return res.status(400).json({ error: result.message });
+
+  res.json({ ok: true, message: result.message });
 });
 
 app.post("/api/buy-cartella", async (req, res) => {
