@@ -85,7 +85,19 @@ async function initDb() {
       user_id TEXT NOT NULL REFERENCES users(id),
       PRIMARY KEY (round_id, card_id)
     );
+
+    CREATE TABLE IF NOT EXISTS game_state (
+      id INTEGER PRIMARY KEY,
+      current_round INTEGER NOT NULL DEFAULT 1
+    );
+
+    INSERT INTO game_state (id, current_round)
+    VALUES (1, 1)
+    ON CONFLICT (id) DO NOTHING;
   `);
+
+  const { rows: gsRows } = await pool.query(`SELECT current_round FROM game_state WHERE id = 1`);
+  currentRound = Number(gsRows[0]?.current_round || 1);
 }
 
 async function getOrCreateUser(user) {
@@ -765,6 +777,22 @@ app.post("/api/buy-cartella", async (req, res) => {
     res.status(500).json({ error: "Database error" });
   } finally {
     client.release();
+  }
+});
+
+app.post("/api/next-round", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+
+  try {
+    const { rows } = await pool.query(
+      `UPDATE game_state SET current_round = current_round + 1 WHERE id = 1 RETURNING current_round`
+    );
+    currentRound = Number(rows[0].current_round);
+    res.json({ ok: true, roundId: currentRound });
+  } catch (err) {
+    console.error("next-round error:", err);
+    res.status(500).json({ error: "Database error" });
   }
 });
 
