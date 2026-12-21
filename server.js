@@ -785,10 +785,12 @@ app.post("/api/next-round", async (req, res) => {
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
 
   try {
+    const oldRound = currentRound;
     const { rows } = await pool.query(
       `UPDATE game_state SET current_round = current_round + 1 WHERE id = 1 RETURNING current_round`
     );
     currentRound = Number(rows[0].current_round);
+    await pool.query(`DELETE FROM locked_cards WHERE round_id = $1`, [oldRound]);
     res.json({ ok: true, roundId: currentRound });
   } catch (err) {
     console.error("next-round error:", err);
