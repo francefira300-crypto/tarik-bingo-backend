@@ -1,9 +1,11 @@
 const express = require("express");
 const cors = require("cors");
 const crypto = require("crypto");
+const { Pool } = require("pg");
 const TelegramBot = require("node-telegram-bot-api");
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
+const DATABASE_URL = process.env.DATABASE_URL;
 const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@tar826dvnsk750";
 const WEBAPP_URL = process.env.WEBAPP_URL || "https://francefira300-crypto.github.io/Tarik-Bingo/";
 const PORT = process.env.PORT || 3000;
@@ -21,39 +23,78 @@ if (!BOT_TOKEN) {
   console.error("BOT_TOKEN missing in environment variables");
   process.exit(1);
 }
+if (!DATABASE_URL) {
+  console.error("DATABASE_URL missing in environment variables");
+  process.exit(1);
+}
+
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: process.env.DB_SSL === "false" ? false : { rejectUnauthorized: false },
+});
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
 const bot = new TelegramBot(BOT_TOKEN, { polling: true });
-
-const users = new Map();
-const lockedCards = new Map();
-const deposits = new Map();
-let nextDepositId = 1;
 let currentRound = 1;
 
 function isAdmin(userId) {
   return ADMIN_IDS.has(String(userId));
 }
 
-function getOrCreateUser(user) {
+async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT DEFAULT '',
+      phone TEXT DEFAULT '',
+      joined_channel BOOLEAN DEFAULT FALSE,
+      bonus_claimed BOOLEAN DEFAULT FALSE,
+      balance_etb INTEGER DEFAULT 0,
+      created_at BIGINT DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS deposits (
+      id SERIAL PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      amount_etb INTEGER NOT NULL,
+      ref TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      reviewed_by TEXT DEFAULT '',
+      created_at BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS locked_cards (
+      round_id INTEGER NOT NULL,
+      card_id INTEGER NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      PRIMARY KEY (round_id, card_id)
+    );
+  `);
+}
+
+async function getOrCreateUser(user) {
   const id = String(user.id);
-  if (!users.has(id)) {
-    users.set(id, {
-      id,
-      username: user.username || "",
-      phone: "",
-      joinedChannel: false,
-      bonusClaimed: false,
-      balanceEtb: 0,
-      owned: new Set(),
-    });
-  }
-  const u = users.get(id);
-  if (user.username) u.username = user.username;
-  return u;
+  const username = user.username || "";
+  await pool.query(
+    `INSERT INTO users (id, username, created_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (id) DO UPDATE
+     SET username = CASE WHEN EXCLUDED.username <> '' THEN EXCLUDED.username ELSE users.username END`,
+    [id, username, Date.now()]
+  );
+  const { rows } = await pool.query(`SELECT * FROM users WHERE id = $1`, [id]);
+  return rows[0];
+}
+
+async function getUserOwnedCards(userId, roundId = currentRound) {
+  const { rows } = await pool.query(
+    `SELECT card_id FROM locked_cards WHERE user_id = $1 AND round_id = $2 ORDER BY card_id ASC`,
+    [String(userId), roundId]
+  );
+  return rows.map((r) => Number(r.card_id));
 }
 
 function verifyInitData(initData) {
@@ -98,7 +139,7 @@ async function notifyAdminsNewDeposit(dep, user) {
   const text =
     `💳 New Deposit Request #${dep.id}\n` +
     `User: ${user.username ? "@" + user.username : user.id} (ID: ${user.id})\n` +
-    `Amount: ${dep.amountEtb} ETB\n` +
+    `Amount: ${dep.amount_etb} ETB\n` +
     `Reference: ${dep.ref || "N/A"}`;
 
   for (const adminId of ADMIN_IDS) {
@@ -118,40 +159,64 @@ async function notifyAdminsNewDeposit(dep, user) {
 }
 
 async function resolveDeposit(depId, action, adminId) {
-  const dep = deposits.get(Number(depId));
-  if (!dep) return { ok: false, message: "Deposit not found." };
-  if (dep.status !== "pending") {
-    return { ok: false, message: `Deposit #${dep.id} is already ${dep.status}.` };
-  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT * FROM deposits WHERE id = $1 FOR UPDATE`,
+      [Number(depId)]
+    );
+    const dep = rows[0];
+    if (!dep) {
+      await client.query("ROLLBACK");
+      return { ok: false, message: "Deposit not found." };
+    }
+    if (dep.status !== "pending") {
+      await client.query("ROLLBACK");
+      return { ok: false, message: `Deposit #${dep.id} is already ${dep.status}.` };
+    }
 
-  const u = users.get(String(dep.userId));
-  if (!u) return { ok: false, message: "User not found." };
+    if (action === "approve") {
+      await client.query(
+        `UPDATE deposits SET status = 'approved', reviewed_by = $1 WHERE id = $2`,
+        [String(adminId), dep.id]
+      );
+      const { rows: uRows } = await client.query(
+        `UPDATE users SET balance_etb = balance_etb + $1 WHERE id = $2 RETURNING balance_etb`,
+        [Number(dep.amount_etb), dep.user_id]
+      );
+      await client.query("COMMIT");
 
-  if (action === "approve") {
-    dep.status = "approved";
-    dep.reviewedBy = String(adminId);
-    u.balanceEtb += Number(dep.amountEtb);
+      const newBal = uRows[0]?.balance_etb ?? 0;
+      await bot.sendMessage(
+        dep.user_id,
+        `✅ Your deposit #${dep.id} (${dep.amount_etb} ETB) has been approved! New balance: ${newBal} ETB.`
+      ).catch(() => {});
+      return { ok: true, message: `Approved #${dep.id} (+${dep.amount_etb} ETB).` };
+    }
+
+    await client.query(
+      `UPDATE deposits SET status = 'rejected', reviewed_by = $1 WHERE id = $2`,
+      [String(adminId), dep.id]
+    );
+    await client.query("COMMIT");
+
     await bot.sendMessage(
-      u.id,
-      `✅ Your deposit #${dep.id} (${dep.amountEtb} ETB) has been approved! New balance: ${u.balanceEtb} ETB.`
+      dep.user_id,
+      `❌ Your deposit #${dep.id} (${dep.amount_etb} ETB) was rejected. Contact admin if needed.`
     ).catch(() => {});
-    return { ok: true, message: `Approved #${dep.id} (+${dep.amountEtb} ETB).` };
+    return { ok: true, message: `Rejected #${dep.id}.` };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("resolveDeposit error:", err);
+    return { ok: false, message: "Database error." };
+  } finally {
+    client.release();
   }
-
-  dep.status = "rejected";
-  dep.reviewedBy = String(adminId);
-  await bot.sendMessage(
-    u.id,
-    `❌ Your deposit #${dep.id} (${dep.amountEtb} ETB) was rejected. Contact admin if needed.`
-  ).catch(() => {});
-  return { ok: true, message: `Rejected #${dep.id}.` };
 }
 
-// Step 1: /start -> request contact
 bot.onText(/\/start/, async (msg) => {
-  const u = getOrCreateUser(msg.from);
-  if (!u.username) u.username = msg.from.username || "";
-
+  await getOrCreateUser(msg.from);
   const rows = [[{ text: "📱 Share Contact", request_contact: true }]];
   if (isAdmin(msg.from.id)) {
     rows.push([{ text: "🛡️ Admin Panel" }]);
@@ -170,14 +235,13 @@ bot.onText(/\/start/, async (msg) => {
   );
 });
 
-// Step 2: Contact shared -> prompt channel join & verify
 bot.on("contact", async (msg) => {
-  const u = getOrCreateUser(msg.from);
+  const u = await getOrCreateUser(msg.from);
   if (msg.contact?.user_id && String(msg.contact.user_id) !== String(msg.from.id)) {
     return bot.sendMessage(msg.chat.id, "Please share your own Telegram contact.");
   }
 
-  u.phone = msg.contact.phone_number;
+  await pool.query(`UPDATE users SET phone = $1 WHERE id = $2`, [msg.contact.phone_number, u.id]);
 
   await bot.sendMessage(
     msg.chat.id,
@@ -194,9 +258,9 @@ bot.on("contact", async (msg) => {
 });
 
 bot.onText(/\/deposit(?:\s+(\d+)(?:\s+(.+))?)?/, async (msg, match) => {
-  const u = getOrCreateUser(msg.from);
+  const u = await getOrCreateUser(msg.from);
   const amount = Number(match?.[1] || 0);
-  const ref = (match?.[2] || "").trim();
+  const ref = (match?.[2] || "").trim().slice(0, 80);
 
   if (!amount || amount < MIN_DEPOSIT_ETB) {
     return bot.sendMessage(
@@ -205,15 +269,13 @@ bot.onText(/\/deposit(?:\s+(\d+)(?:\s+(.+))?)?/, async (msg, match) => {
     );
   }
 
-  const dep = {
-    id: nextDepositId++,
-    userId: u.id,
-    amountEtb: amount,
-    ref,
-    status: "pending",
-    createdAt: Date.now(),
-  };
-  deposits.set(dep.id, dep);
+  const { rows } = await pool.query(
+    `INSERT INTO deposits (user_id, amount_etb, ref, status, created_at)
+     VALUES ($1, $2, $3, 'pending', $4)
+     RETURNING *`,
+    [u.id, amount, ref, Date.now()]
+  );
+  const dep = rows[0];
 
   await bot.sendMessage(
     msg.chat.id,
@@ -227,19 +289,27 @@ bot.onText(/^🛡️ Admin Panel$|\/admin/, async (msg) => {
     return bot.sendMessage(msg.chat.id, "Access denied. Admin only.");
   }
 
-  const pending = [...deposits.values()].filter((d) => d.status === "pending");
+  const { rows: pending } = await pool.query(
+    `SELECT d.*, u.username
+     FROM deposits d
+     LEFT JOIN users u ON u.id = d.user_id
+     WHERE d.status = 'pending'
+     ORDER BY d.id ASC
+     LIMIT 10`
+  );
+
   if (!pending.length) {
+    const { rows: cRows } = await pool.query(`SELECT COUNT(*)::int AS cnt FROM users`);
     return bot.sendMessage(
       msg.chat.id,
-      `🛡️ Admin Panel\nPending deposits: 0\nTotal users: ${users.size}\nCurrent round: ${currentRound}`
+      `🛡️ Admin Panel\nPending deposits: 0\nTotal users: ${cRows[0].cnt}\nCurrent round: ${currentRound}`
     );
   }
 
-  for (const dep of pending.slice(0, 10)) {
-    const u = users.get(String(dep.userId));
+  for (const dep of pending) {
     await bot.sendMessage(
       msg.chat.id,
-      `⏳ Pending #${dep.id} | User: ${u?.username ? "@" + u.username : dep.userId} | ${dep.amountEtb} ETB | Ref: ${dep.ref || "N/A"}`,
+      `⏳ Pending #${dep.id} | User: ${dep.username ? "@" + dep.username : dep.user_id} | ${dep.amount_etb} ETB | Ref: ${dep.ref || "N/A"}`,
       {
         reply_markup: {
           inline_keyboard: [
@@ -266,7 +336,6 @@ bot.onText(/\/reject\s+(\d+)/, async (msg, match) => {
   await bot.sendMessage(msg.chat.id, res.message);
 });
 
-// Step 3: Verify channel membership & credit 30 ETB bonus once
 bot.on("callback_query", async (query) => {
   const data = query.data || "";
 
@@ -288,7 +357,7 @@ bot.on("callback_query", async (query) => {
   }
 
   if (data !== "verify_bonus") return;
-  const u = getOrCreateUser(query.from);
+  const u = await getOrCreateUser(query.from);
 
   if (!u.phone) {
     await bot.answerCallbackQuery(query.id, {
@@ -307,18 +376,35 @@ bot.on("callback_query", async (query) => {
     return;
   }
 
-  u.joinedChannel = true;
+  const client = await pool.connect();
   let bonusMsg = "";
-  if (!u.bonusClaimed) {
-    u.bonusClaimed = true;
-    u.balanceEtb += WELCOME_BONUS_ETB;
-    bonusMsg = `🎉 ${WELCOME_BONUS_ETB} ETB welcome bonus credited!\n`;
+  let newBal = u.balance_etb;
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(`SELECT * FROM users WHERE id = $1 FOR UPDATE`, [u.id]);
+    const cur = rows[0];
+    if (!cur.bonus_claimed) {
+      const { rows: upd } = await client.query(
+        `UPDATE users SET joined_channel = TRUE, bonus_claimed = TRUE, balance_etb = balance_etb + $1 WHERE id = $2 RETURNING balance_etb`,
+        [WELCOME_BONUS_ETB, u.id]
+      );
+      newBal = upd[0].balance_etb;
+      bonusMsg = `🎉 ${WELCOME_BONUS_ETB} ETB welcome bonus credited!\n`;
+    } else {
+      await client.query(`UPDATE users SET joined_channel = TRUE WHERE id = $1`, [u.id]);
+      newBal = cur.balance_etb;
+    }
+    await client.query("COMMIT");
+  } catch {
+    await client.query("ROLLBACK").catch(() => {});
+  } finally {
+    client.release();
   }
 
   await bot.answerCallbackQuery(query.id, { text: "Verified!" });
   await bot.sendMessage(
     query.from.id,
-    `✅ Verified!\n${bonusMsg}Balance: ${u.balanceEtb} ETB. You can start playing now.`,
+    `✅ Verified!\n${bonusMsg}Balance: ${newBal} ETB. You can start playing now.`,
     {
       reply_markup: {
         inline_keyboard: [[{ text: "🎮 Play Tarik Bingo", web_app: { url: WEBAPP_URL } }]],
@@ -331,13 +417,15 @@ app.post("/api/session", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
 
-  const u = getOrCreateUser(tgUser);
+  const u = await getOrCreateUser(tgUser);
   const isMember = await checkChannelMember(u.id);
-  u.joinedChannel = isMember;
+  await pool.query(`UPDATE users SET joined_channel = $1 WHERE id = $2`, [isMember, u.id]);
 
-  const locked = [...lockedCards.entries()]
-    .filter(([, v]) => v.roundId === currentRound)
-    .map(([cardId, v]) => ({ cardId: Number(cardId), userId: v.userId }));
+  const owned = await getUserOwnedCards(u.id, currentRound);
+  const { rows: lockRows } = await pool.query(
+    `SELECT card_id, user_id FROM locked_cards WHERE round_id = $1`,
+    [currentRound]
+  );
 
   res.json({
     roundId: currentRound,
@@ -346,12 +434,12 @@ app.post("/api/session", async (req, res) => {
       id: u.id,
       username: u.username,
       phone: u.phone,
-      joinedChannel: u.joinedChannel,
-      bonusClaimed: u.bonusClaimed,
-      balanceEtb: u.balanceEtb,
-      owned: [...u.owned],
+      joinedChannel: isMember,
+      bonusClaimed: u.bonus_claimed,
+      balanceEtb: u.balance_etb,
+      owned,
     },
-    locked,
+    locked: lockRows.map((r) => ({ cardId: Number(r.card_id), userId: r.user_id })),
   });
 });
 
@@ -365,28 +453,45 @@ app.post("/api/deposit-request", async (req, res) => {
     return res.status(400).json({ error: `Minimum deposit is ${MIN_DEPOSIT_ETB} ETB` });
   }
 
-  const u = getOrCreateUser(tgUser);
-  const dep = {
-    id: nextDepositId++,
-    userId: u.id,
-    amountEtb,
-    ref,
-    status: "pending",
-    createdAt: Date.now(),
-  };
-  deposits.set(dep.id, dep);
+  const u = await getOrCreateUser(tgUser);
+  const { rows } = await pool.query(
+    `INSERT INTO deposits (user_id, amount_etb, ref, status, created_at)
+     VALUES ($1, $2, $3, 'pending', $4)
+     RETURNING *`,
+    [u.id, amountEtb, ref, Date.now()]
+  );
+  const dep = rows[0];
 
   await notifyAdminsNewDeposit(dep, u);
-  res.json({ ok: true, deposit: dep });
+  res.json({
+    ok: true,
+    deposit: {
+      id: dep.id,
+      userId: dep.user_id,
+      amountEtb: dep.amount_etb,
+      ref: dep.ref,
+      status: dep.status,
+      createdAt: dep.created_at,
+    },
+  });
 });
 
-app.get("/api/admin/deposits", (req, res) => {
+app.get("/api/admin/deposits", async (req, res) => {
   const tgUser = verifyInitData(req.headers["x-init-data"]);
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
   if (!isAdmin(tgUser.id)) return res.status(403).json({ error: "Admin only" });
 
-  const list = [...deposits.values()].sort((a, b) => b.id - a.id);
-  res.json({ deposits: list });
+  const { rows } = await pool.query(`SELECT * FROM deposits ORDER BY id DESC LIMIT 100`);
+  res.json({
+    deposits: rows.map((d) => ({
+      id: d.id,
+      userId: d.user_id,
+      amountEtb: d.amount_etb,
+      ref: d.ref,
+      status: d.status,
+      createdAt: d.created_at,
+    })),
+  });
 });
 
 app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
@@ -412,31 +517,67 @@ app.post("/api/buy-cartella", async (req, res) => {
     return res.status(400).json({ error: "Cartella must be between 1 and 400" });
   }
 
-  const u = getOrCreateUser(tgUser);
+  const u = await getOrCreateUser(tgUser);
   const isMember = await checkChannelMember(u.id);
   if (!isMember) {
     return res.status(403).json({ error: "Please join the channel first" });
   }
 
-  const existing = lockedCards.get(cardId);
-  if (existing && existing.roundId === currentRound) {
-    if (existing.userId === u.id) {
-      return res.json({ ok: true, balanceEtb: u.balanceEtb, owned: [...u.owned] });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: lockRows } = await client.query(
+      `SELECT user_id FROM locked_cards WHERE round_id = $1 AND card_id = $2`,
+      [currentRound, cardId]
+    );
+
+    if (lockRows.length) {
+      await client.query("COMMIT");
+      if (String(lockRows[0].user_id) === String(u.id)) {
+        const owned = await getUserOwnedCards(u.id, currentRound);
+        return res.json({ ok: true, balanceEtb: u.balance_etb, owned });
+      }
+      return res.status(409).json({ error: `Cartella #${cardId} is already taken by another player` });
     }
-    return res.status(409).json({ error: `Cartella #${cardId} is already taken by another player` });
+
+    const { rows: uRows } = await client.query(
+      `SELECT balance_etb FROM users WHERE id = $1 FOR UPDATE`,
+      [u.id]
+    );
+    const curBal = Number(uRows[0]?.balance_etb || 0);
+    if (curBal < stake) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Insufficient ETB balance" });
+    }
+
+    const { rows: updRows } = await client.query(
+      `UPDATE users SET balance_etb = balance_etb - $1 WHERE id = $2 RETURNING balance_etb`,
+      [stake, u.id]
+    );
+    await client.query(
+      `INSERT INTO locked_cards (round_id, card_id, user_id) VALUES ($1, $2, $3)`,
+      [currentRound, cardId, u.id]
+    );
+    await client.query("COMMIT");
+
+    const owned = await getUserOwnedCards(u.id, currentRound);
+    res.json({ ok: true, balanceEtb: Number(updRows[0].balance_etb), owned });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("buy-cartella error:", err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
   }
-
-  if (u.balanceEtb < stake) {
-    return res.status(400).json({ error: "Insufficient ETB balance" });
-  }
-
-  u.balanceEtb -= stake;
-  u.owned.add(cardId);
-  lockedCards.set(cardId, { userId: u.id, roundId: currentRound });
-
-  res.json({ ok: true, balanceEtb: u.balanceEtb, owned: [...u.owned] });
 });
 
-app.listen(PORT, () => {
-  console.log(`Tarik Bingo backend running on port ${PORT}`);
-});
+initDb()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`Tarik Bingo backend (PostgreSQL) running on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error("Failed to initialize database:", err);
+    process.exit(1);
+  });
