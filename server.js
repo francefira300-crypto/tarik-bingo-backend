@@ -10,6 +10,7 @@ const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@tar826dvnsk750";
 const WEBAPP_URL = process.env.WEBAPP_URL || "https://francefira300-crypto.github.io/Tarik-Bingo/";
 const PORT = process.env.PORT || 3000;
 const MIN_DEPOSIT_ETB = 50;
+const MIN_WITHDRAW_ETB = 50;
 const WELCOME_BONUS_ETB = 30;
 
 const ADMIN_IDS = new Set(
@@ -61,6 +62,18 @@ async function initDb() {
       user_id TEXT NOT NULL REFERENCES users(id),
       amount_etb INTEGER NOT NULL,
       ref TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      reviewed_by TEXT DEFAULT '',
+      created_at BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS withdrawals (
+      id SERIAL PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      amount_etb INTEGER NOT NULL,
+      provider TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      account TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
       reviewed_by TEXT DEFAULT '',
       created_at BIGINT NOT NULL
@@ -158,6 +171,32 @@ async function notifyAdminsNewDeposit(dep, user) {
   }
 }
 
+async function notifyAdminsNewWithdrawal(wd, user) {
+  if (!ADMIN_IDS.size) return;
+  const text =
+    `🏧 New Withdrawal Request #${wd.id}\n` +
+    `User: ${user.username ? "@" + user.username : user.id} (ID: ${user.id})\n` +
+    `Amount: ${wd.amount_etb} ETB\n` +
+    `Provider: ${wd.provider}\n` +
+    `Name: ${wd.full_name}\n` +
+    `Account: ${wd.account}`;
+
+  for (const adminId of ADMIN_IDS) {
+    try {
+      await bot.sendMessage(adminId, text, {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "✅ Approve", callback_data: `wd_approve_${wd.id}` },
+              { text: "❌ Reject & Refund", callback_data: `wd_reject_${wd.id}` },
+            ],
+          ],
+        },
+      });
+    } catch {}
+  }
+}
+
 async function resolveDeposit(depId, action, adminId) {
   const client = await pool.connect();
   try {
@@ -209,6 +248,63 @@ async function resolveDeposit(depId, action, adminId) {
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     console.error("resolveDeposit error:", err);
+    return { ok: false, message: "Database error." };
+  } finally {
+    client.release();
+  }
+}
+
+async function resolveWithdrawal(wdId, action, adminId) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE`,
+      [Number(wdId)]
+    );
+    const wd = rows[0];
+    if (!wd) {
+      await client.query("ROLLBACK");
+      return { ok: false, message: "Withdrawal not found." };
+    }
+    if (wd.status !== "pending") {
+      await client.query("ROLLBACK");
+      return { ok: false, message: `Withdrawal #${wd.id} is already ${wd.status}.` };
+    }
+
+    if (action === "approve") {
+      await client.query(
+        `UPDATE withdrawals SET status = 'approved', reviewed_by = $1 WHERE id = $2`,
+        [String(adminId), wd.id]
+      );
+      await client.query("COMMIT");
+
+      await bot.sendMessage(
+        wd.user_id,
+        `✅ Your withdrawal #${wd.id} (${wd.amount_etb} ETB via ${wd.provider}) has been approved and sent.`
+      ).catch(() => {});
+      return { ok: true, message: `Approved withdrawal #${wd.id}.` };
+    }
+
+    await client.query(
+      `UPDATE withdrawals SET status = 'rejected', reviewed_by = $1 WHERE id = $2`,
+      [String(adminId), wd.id]
+    );
+    const { rows: uRows } = await client.query(
+      `UPDATE users SET balance_etb = balance_etb + $1 WHERE id = $2 RETURNING balance_etb`,
+      [Number(wd.amount_etb), wd.user_id]
+    );
+    await client.query("COMMIT");
+
+    const newBal = uRows[0]?.balance_etb ?? 0;
+    await bot.sendMessage(
+      wd.user_id,
+      `❌ Your withdrawal #${wd.id} (${wd.amount_etb} ETB) was rejected. Amount refunded. Balance: ${newBal} ETB.`
+    ).catch(() => {});
+    return { ok: true, message: `Rejected & refunded #${wd.id}.` };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("resolveWithdrawal error:", err);
     return { ok: false, message: "Database error." };
   } finally {
     client.release();
@@ -289,7 +385,7 @@ bot.onText(/^🛡️ Admin Panel$|\/admin/, async (msg) => {
     return bot.sendMessage(msg.chat.id, "Access denied. Admin only.");
   }
 
-  const { rows: pending } = await pool.query(
+  const { rows: pendingDeps } = await pool.query(
     `SELECT d.*, u.username
      FROM deposits d
      LEFT JOIN users u ON u.id = d.user_id
@@ -298,24 +394,50 @@ bot.onText(/^🛡️ Admin Panel$|\/admin/, async (msg) => {
      LIMIT 10`
   );
 
-  if (!pending.length) {
+  const { rows: pendingWds } = await pool.query(
+    `SELECT w.*, u.username
+     FROM withdrawals w
+     LEFT JOIN users u ON u.id = w.user_id
+     WHERE w.status = 'pending'
+     ORDER BY w.id ASC
+     LIMIT 10`
+  );
+
+  if (!pendingDeps.length && !pendingWds.length) {
     const { rows: cRows } = await pool.query(`SELECT COUNT(*)::int AS cnt FROM users`);
     return bot.sendMessage(
       msg.chat.id,
-      `🛡️ Admin Panel\nPending deposits: 0\nTotal users: ${cRows[0].cnt}\nCurrent round: ${currentRound}`
+      `🛡️ Admin Panel\nPending deposits: 0\nPending withdrawals: 0\nTotal users: ${cRows[0].cnt}\nCurrent round: ${currentRound}`
     );
   }
 
-  for (const dep of pending) {
+  for (const dep of pendingDeps) {
     await bot.sendMessage(
       msg.chat.id,
-      `⏳ Pending #${dep.id} | User: ${dep.username ? "@" + dep.username : dep.user_id} | ${dep.amount_etb} ETB | Ref: ${dep.ref || "N/A"}`,
+      `💳 Pending Deposit #${dep.id} | User: ${dep.username ? "@" + dep.username : dep.user_id} | ${dep.amount_etb} ETB | Ref: ${dep.ref || "N/A"}`,
       {
         reply_markup: {
           inline_keyboard: [
             [
               { text: "✅ Approve", callback_data: `dep_approve_${dep.id}` },
               { text: "❌ Reject", callback_data: `dep_reject_${dep.id}` },
+            ],
+          ],
+        },
+      }
+    );
+  }
+
+  for (const wd of pendingWds) {
+    await bot.sendMessage(
+      msg.chat.id,
+      `🏧 Pending Withdrawal #${wd.id} | User: ${wd.username ? "@" + wd.username : wd.user_id} | ${wd.amount_etb} ETB | ${wd.provider}: ${wd.account} (${wd.full_name})`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "✅ Approve", callback_data: `wd_approve_${wd.id}` },
+              { text: "❌ Reject & Refund", callback_data: `wd_reject_${wd.id}` },
             ],
           ],
         },
@@ -346,6 +468,23 @@ bot.on("callback_query", async (query) => {
     const isApprove = data.startsWith("dep_approve_");
     const depId = Number(data.replace(isApprove ? "dep_approve_" : "dep_reject_", ""));
     const res = await resolveDeposit(depId, isApprove ? "approve" : "reject", query.from.id);
+    await bot.answerCallbackQuery(query.id, { text: res.message, show_alert: !res.ok });
+    if (res.ok && query.message) {
+      await bot.editMessageText(`${query.message.text}\n\nStatus: ${res.message}`, {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (data.startsWith("wd_approve_") || data.startsWith("wd_reject_")) {
+    if (!isAdmin(query.from.id)) {
+      return bot.answerCallbackQuery(query.id, { text: "Admin only!", show_alert: true });
+    }
+    const isApprove = data.startsWith("wd_approve_");
+    const wdId = Number(data.replace(isApprove ? "wd_approve_" : "wd_reject_", ""));
+    const res = await resolveWithdrawal(wdId, isApprove ? "approve" : "reject", query.from.id);
     await bot.answerCallbackQuery(query.id, { text: res.message, show_alert: !res.ok });
     if (res.ok && query.message) {
       await bot.editMessageText(`${query.message.text}\n\nStatus: ${res.message}`, {
@@ -474,6 +613,64 @@ app.post("/api/deposit-request", async (req, res) => {
       createdAt: dep.created_at,
     },
   });
+});
+
+app.post("/api/withdraw-request", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+
+  const amountEtb = Number(req.body?.amountEtb || 0);
+  const provider = String(req.body?.provider || "CBE").trim().slice(0, 40);
+  const fullName = String(req.body?.fullName || "").trim().slice(0, 100);
+  const account = String(req.body?.account || "").trim().slice(0, 100);
+
+  if (!Number.isFinite(amountEtb) || amountEtb < MIN_WITHDRAW_ETB) {
+    return res.status(400).json({ error: `Minimum withdrawal is ${MIN_WITHDRAW_ETB} ETB` });
+  }
+  if (!fullName || !account) {
+    return res.status(400).json({ error: "Account holder name and account number are required" });
+  }
+
+  const u = await getOrCreateUser(tgUser);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: uRows } = await client.query(
+      `SELECT balance_etb FROM users WHERE id = $1 FOR UPDATE`,
+      [u.id]
+    );
+    const curBal = Number(uRows[0]?.balance_etb || 0);
+    if (curBal < amountEtb) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Insufficient balance" });
+    }
+
+    const { rows: upd } = await client.query(
+      `UPDATE users SET balance_etb = balance_etb - $1 WHERE id = $2 RETURNING balance_etb`,
+      [amountEtb, u.id]
+    );
+    const { rows: wRows } = await client.query(
+      `INSERT INTO withdrawals (user_id, amount_etb, provider, full_name, account, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+       RETURNING *`,
+      [u.id, amountEtb, provider, fullName, account, Date.now()]
+    );
+    await client.query("COMMIT");
+
+    const wd = wRows[0];
+    await notifyAdminsNewWithdrawal(wd, u);
+    res.json({
+      ok: true,
+      balanceEtb: Number(upd[0].balance_etb),
+      withdrawal: wd,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("withdraw-request error:", err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
+  }
 });
 
 app.get("/api/admin/deposits", async (req, res) => {
