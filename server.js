@@ -8,6 +8,7 @@ const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@tar826dvnsk750";
 const WEBAPP_URL = process.env.WEBAPP_URL || "https://francefira300-crypto.github.io/Tarik-Bingo/";
 const PORT = process.env.PORT || 3000;
 const MIN_DEPOSIT_ETB = 50;
+const WELCOME_BONUS_ETB = 30;
 
 const ADMIN_IDS = new Set(
   (process.env.ADMIN_IDS || "")
@@ -146,8 +147,11 @@ async function resolveDeposit(depId, action, adminId) {
   return { ok: true, message: `Rejected #${dep.id}.` };
 }
 
+// Step 1: /start -> request contact
 bot.onText(/\/start/, async (msg) => {
   const u = getOrCreateUser(msg.from);
+  if (!u.username) u.username = msg.from.username || "";
+
   const rows = [[{ text: "📱 Share Contact", request_contact: true }]];
   if (isAdmin(msg.from.id)) {
     rows.push([{ text: "🛡️ Admin Panel" }]);
@@ -155,7 +159,7 @@ bot.onText(/\/start/, async (msg) => {
 
   await bot.sendMessage(
     msg.chat.id,
-    "Welcome to Tarik Bingo (1–400)! Please share your phone number first to continue.",
+    `Welcome to Tarik Bingo (1–400)!\n\nStep 1: Share your phone number.\nStep 2: Join ${CHANNEL_USERNAME}.\nStep 3: Verify to claim ${WELCOME_BONUS_ETB} ETB bonus.`,
     {
       reply_markup: {
         keyboard: rows,
@@ -164,7 +168,29 @@ bot.onText(/\/start/, async (msg) => {
       },
     }
   );
-  if (!u.username) u.username = msg.from.username || "";
+});
+
+// Step 2: Contact shared -> prompt channel join & verify
+bot.on("contact", async (msg) => {
+  const u = getOrCreateUser(msg.from);
+  if (msg.contact?.user_id && String(msg.contact.user_id) !== String(msg.from.id)) {
+    return bot.sendMessage(msg.chat.id, "Please share your own Telegram contact.");
+  }
+
+  u.phone = msg.contact.phone_number;
+
+  await bot.sendMessage(
+    msg.chat.id,
+    `Phone number saved! Now join ${CHANNEL_USERNAME} and tap "Verify & Claim ${WELCOME_BONUS_ETB} ETB".`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "📢 Join Channel", url: `https://t.me/${CHANNEL_USERNAME.replace(/^@/, "")}` }],
+          [{ text: `✅ Verify & Claim ${WELCOME_BONUS_ETB} ETB`, callback_data: "verify_bonus" }],
+        ],
+      },
+    }
+  );
 });
 
 bot.onText(/\/deposit(?:\s+(\d+)(?:\s+(.+))?)?/, async (msg, match) => {
@@ -240,24 +266,7 @@ bot.onText(/\/reject\s+(\d+)/, async (msg, match) => {
   await bot.sendMessage(msg.chat.id, res.message);
 });
 
-bot.on("contact", async (msg) => {
-  const u = getOrCreateUser(msg.from);
-  u.phone = msg.contact.phone_number;
-
-  await bot.sendMessage(
-    msg.chat.id,
-    `Phone number saved! Now join our channel (${CHANNEL_USERNAME}) and tap "Verify & Claim 30 ETB".`,
-    {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "📢 Join Channel", url: `https://t.me/${CHANNEL_USERNAME.replace(/^@/, "")}` }],
-          [{ text: "✅ Verify & Claim 30 ETB", callback_data: "verify_bonus" }],
-        ],
-      },
-    }
-  );
-});
-
+// Step 3: Verify channel membership & credit 30 ETB bonus once
 bot.on("callback_query", async (query) => {
   const data = query.data || "";
 
@@ -280,26 +289,36 @@ bot.on("callback_query", async (query) => {
 
   if (data !== "verify_bonus") return;
   const u = getOrCreateUser(query.from);
-  const isMember = await checkChannelMember(u.id);
 
+  if (!u.phone) {
+    await bot.answerCallbackQuery(query.id, {
+      text: "Please share your phone number first!",
+      show_alert: true,
+    });
+    return;
+  }
+
+  const isMember = await checkChannelMember(u.id);
   if (!isMember) {
     await bot.answerCallbackQuery(query.id, {
-      text: "Please join the channel first!",
+      text: `Please join ${CHANNEL_USERNAME} first!`,
       show_alert: true,
     });
     return;
   }
 
   u.joinedChannel = true;
+  let bonusMsg = "";
   if (!u.bonusClaimed) {
     u.bonusClaimed = true;
-    u.balanceEtb += 30;
+    u.balanceEtb += WELCOME_BONUS_ETB;
+    bonusMsg = `🎉 ${WELCOME_BONUS_ETB} ETB welcome bonus credited!\n`;
   }
 
   await bot.answerCallbackQuery(query.id, { text: "Verified!" });
   await bot.sendMessage(
     query.from.id,
-    `✅ Verified! Balance: ${u.balanceEtb} ETB. You can start playing now.`,
+    `✅ Verified!\n${bonusMsg}Balance: ${u.balanceEtb} ETB. You can start playing now.`,
     {
       reply_markup: {
         inline_keyboard: [[{ text: "🎮 Play Tarik Bingo", web_app: { url: WEBAPP_URL } }]],
