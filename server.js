@@ -11,10 +11,12 @@ const CHANNEL_USERNAME = rawChannel
   ? (rawChannel.startsWith("@") ? rawChannel : `@${rawChannel}`)
   : "@tarikbingo";
 const WEBAPP_URL = process.env.WEBAPP_URL || "https://francefira300-crypto.github.io/Tarik-Bingo/";
+const BOT_USERNAME = (process.env.BOT_USERNAME || "TarikBingo_bot").replace(/^@/, "");
 const PORT = process.env.PORT || 3000;
 const MIN_DEPOSIT_ETB = 50;
 const MIN_WITHDRAW_ETB = 50;
 const WELCOME_BONUS_ETB = 30;
+const REFERRAL_BONUS_ETB = 10;
 const STAKE_PER_CARTELLA = 10;
 const MAX_CARTELLAS_PER_ROUND = 3;
 const LOBBY_SECONDS = 45;
@@ -86,7 +88,32 @@ async function initDb() {
       joined_channel BOOLEAN DEFAULT FALSE,
       bonus_claimed BOOLEAN DEFAULT FALSE,
       balance_etb INTEGER DEFAULT 0,
+      invited_by TEXT DEFAULT '',
+      referral_rewarded BOOLEAN DEFAULT FALSE,
+      referral_count INTEGER DEFAULT 0,
+      referral_earned_etb INTEGER DEFAULT 0,
       created_at BIGINT DEFAULT 0
+    );
+
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS invited_by TEXT DEFAULT '';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_rewarded BOOLEAN DEFAULT FALSE;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_count INTEGER DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_earned_etb INTEGER DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS promo_codes (
+      code TEXT PRIMARY KEY,
+      reward_etb INTEGER NOT NULL,
+      max_uses INTEGER NOT NULL DEFAULT 100,
+      used_count INTEGER NOT NULL DEFAULT 0,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS promo_redemptions (
+      code TEXT NOT NULL REFERENCES promo_codes(code),
+      user_id TEXT NOT NULL REFERENCES users(id),
+      redeemed_at BIGINT NOT NULL,
+      PRIMARY KEY (code, user_id)
     );
 
     CREATE TABLE IF NOT EXISTS deposits (
@@ -145,18 +172,71 @@ async function initDb() {
   roundStartedAt = Date.now();
 }
 
-async function getOrCreateUser(user) {
+async function getOrCreateUser(user, referrerId = "") {
   const id = String(user.id);
   const username = user.username || "";
+  const cleanRef = String(referrerId || "").trim();
+  const validRef = cleanRef && cleanRef !== id ? cleanRef : "";
+
   await pool.query(
-    `INSERT INTO users (id, username, created_at)
-     VALUES ($1, $2, $3)
+    `INSERT INTO users (id, username, invited_by, created_at)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (id) DO UPDATE
-     SET username = CASE WHEN EXCLUDED.username <> '' THEN EXCLUDED.username ELSE users.username END`,
-    [id, username, Date.now()]
+     SET username = CASE WHEN EXCLUDED.username <> '' THEN EXCLUDED.username ELSE users.username END,
+         invited_by = CASE WHEN users.invited_by = '' AND EXCLUDED.invited_by <> '' THEN EXCLUDED.invited_by ELSE users.invited_by END`,
+    [id, username, validRef, Date.now()]
   );
   const { rows } = await pool.query(`SELECT * FROM users WHERE id = $1`, [id]);
   return rows[0];
+}
+
+async function awardReferralIfEligible(invitedUserId) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT id, invited_by, referral_rewarded FROM users WHERE id = $1 FOR UPDATE`,
+      [String(invitedUserId)]
+    );
+    const u = rows[0];
+    if (!u || !u.invited_by || u.referral_rewarded || String(u.invited_by) === String(u.id)) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+    const { rows: refRows } = await client.query(
+      `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+      [String(u.invited_by)]
+    );
+    if (!refRows.length) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+    await client.query(
+      `UPDATE users
+       SET balance_etb = balance_etb + $1,
+           referral_count = referral_count + 1,
+           referral_earned_etb = referral_earned_etb + $1
+       WHERE id = $2`,
+      [REFERRAL_BONUS_ETB, String(u.invited_by)]
+    );
+    await client.query(
+      `UPDATE users SET referral_rewarded = TRUE WHERE id = $1`,
+      [String(u.id)]
+    );
+    await client.query("COMMIT");
+
+    await bot.sendMessage(
+      String(u.invited_by),
+      `🎉 Referral Bonus! Your friend joined Tarik Bingo. +${REFERRAL_BONUS_ETB} ETB credited!`
+    ).catch(() => {});
+    return true;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("awardReferralIfEligible error:", err);
+    return false;
+  } finally {
+    client.release();
+  }
 }
 
 async function getUserOwnedCards(userId, roundId = currentRound) {
@@ -368,8 +448,12 @@ async function resolveWithdrawal(wdId, action, adminId) {
   }
 }
 
-bot.onText(/\/start/, async (msg) => {
-  await getOrCreateUser(msg.from);
+bot.onText(/\/start(?:\s+(.+))?/, async (msg, match) => {
+  const startParam = String(match?.[1] || "").trim();
+  const refId = startParam.startsWith("ref_") ? startParam.slice(4).trim() : "";
+  await getOrCreateUser(msg.from, refId);
+  await awardReferralIfEligible(msg.from.id);
+
   const rows = [[{ text: "📱 Share Contact", request_contact: true }]];
   if (isAdmin(msg.from.id)) {
     rows.push([{ text: "🛡️ Admin Panel" }]);
@@ -386,6 +470,24 @@ bot.onText(/\/start/, async (msg) => {
       },
     }
   );
+});
+
+bot.onText(/\/createpromo\s+([A-Za-z0-9_-]+)\s+(\d+)(?:\s+(\d+))?/, async (msg, match) => {
+  if (!isAdmin(msg.from.id)) return bot.sendMessage(msg.chat.id, "Admin only.");
+  const code = String(match[1]).trim().toUpperCase().slice(0, 32);
+  const reward = Number(match[2]);
+  const maxUses = Number(match[3] || 100);
+  if (!reward || reward <= 0 || maxUses <= 0) {
+    return bot.sendMessage(msg.chat.id, "Usage: /createpromo CODE REWARD_ETB [MAX_USES]");
+  }
+  await pool.query(
+    `INSERT INTO promo_codes (code, reward_etb, max_uses, used_count, active, created_at)
+     VALUES ($1, $2, $3, 0, TRUE, $4)
+     ON CONFLICT (code) DO UPDATE
+     SET reward_etb = EXCLUDED.reward_etb, max_uses = EXCLUDED.max_uses, active = TRUE`,
+    [code, reward, maxUses, Date.now()]
+  );
+  await bot.sendMessage(msg.chat.id, `✅ Promo code ${code} ready: +${reward} ETB (max ${maxUses} uses).`);
 });
 
 bot.on("contact", async (msg) => {
@@ -597,6 +699,8 @@ bot.on("callback_query", async (query) => {
     client.release();
   }
 
+  await awardReferralIfEligible(u.id);
+
   await bot.answerCallbackQuery(query.id, { text: "Verified!" });
   await bot.sendMessage(
     query.from.id,
@@ -680,6 +784,8 @@ app.post("/api/session", async (req, res) => {
   res.json({
     roundId: currentRound,
     isAdmin: isAdmin(u.id),
+    botUsername: BOT_USERNAME,
+    referralBonusEtb: REFERRAL_BONUS_ETB,
     user: {
       id: u.id,
       username: u.username,
@@ -687,10 +793,76 @@ app.post("/api/session", async (req, res) => {
       joinedChannel: isMember,
       bonusClaimed: u.bonus_claimed,
       balanceEtb: u.balance_etb,
+      referralCount: Number(u.referral_count || 0),
+      referralEarnedEtb: Number(u.referral_earned_etb || 0),
+      referralLink: `https://t.me/${BOT_USERNAME}?start=ref_${u.id}`,
       owned,
     },
     locked: lockRows.map((r) => ({ cardId: Number(r.card_id), userId: r.user_id })),
   });
+});
+
+app.post("/api/redeem-promo", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+
+  const code = String(req.body?.code || "").trim().toUpperCase().slice(0, 32);
+  if (!code) return res.status(400).json({ error: "Enter a promo code" });
+
+  const u = await getOrCreateUser(tgUser);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: pRows } = await client.query(
+      `SELECT * FROM promo_codes WHERE code = $1 FOR UPDATE`,
+      [code]
+    );
+    const promo = pRows[0];
+    if (!promo || !promo.active) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Invalid or inactive promo code" });
+    }
+    if (Number(promo.used_count) >= Number(promo.max_uses)) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Promo code usage limit reached" });
+    }
+
+    const { rows: redRows } = await client.query(
+      `SELECT 1 FROM promo_redemptions WHERE code = $1 AND user_id = $2`,
+      [code, u.id]
+    );
+    if (redRows.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "You already redeemed this promo code" });
+    }
+
+    await client.query(
+      `INSERT INTO promo_redemptions (code, user_id, redeemed_at) VALUES ($1, $2, $3)`,
+      [code, u.id, Date.now()]
+    );
+    await client.query(
+      `UPDATE promo_codes SET used_count = used_count + 1 WHERE code = $1`,
+      [code]
+    );
+    const { rows: uRows } = await client.query(
+      `UPDATE users SET balance_etb = balance_etb + $1 WHERE id = $2 RETURNING balance_etb`,
+      [Number(promo.reward_etb), u.id]
+    );
+    await client.query("COMMIT");
+
+    res.json({
+      ok: true,
+      code,
+      rewardEtb: Number(promo.reward_etb),
+      balanceEtb: Number(uRows[0].balance_etb),
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("redeem-promo error:", err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
+  }
 });
 
 app.get("/api/round-state", async (req, res) => {
