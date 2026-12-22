@@ -126,6 +126,18 @@ async function initDb() {
     INSERT INTO game_state (id, current_round)
     VALUES (1, 1)
     ON CONFLICT (id) DO NOTHING;
+
+    CREATE TABLE IF NOT EXISTS payment_accounts (
+      provider TEXT PRIMARY KEY,
+      owner TEXT NOT NULL,
+      account TEXT NOT NULL
+    );
+
+    INSERT INTO payment_accounts (provider, owner, account) VALUES
+      ('TeleBirr', 'Tarik Bingo', '0919030679'),
+      ('CBE Birr', 'Tarik Bingo', '1000000000000'),
+      ('M-PESA',   'Tarik Bingo', '0700000000')
+    ON CONFLICT (provider) DO NOTHING;
   `);
 
   const { rows: gsRows } = await pool.query(`SELECT current_round FROM game_state WHERE id = 1`);
@@ -595,6 +607,60 @@ bot.on("callback_query", async (query) => {
       },
     }
   );
+});
+
+app.get("/api/payment-accounts", async (req, res) => {
+  try {
+    const { rows } = await pool.query(`SELECT provider, owner, account FROM payment_accounts`);
+    const accounts = {};
+    for (const r of rows) {
+      accounts[r.provider] = { owner: r.owner, account: r.account };
+    }
+    res.json({ ok: true, accounts });
+  } catch (err) {
+    console.error("get payment-accounts error:", err);
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
+app.post("/api/admin/payment-accounts", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+  if (!isAdmin(tgUser.id)) return res.status(403).json({ error: "Admin only" });
+
+  const accounts = req.body?.accounts || {};
+  const providers = ["TeleBirr", "CBE Birr", "M-PESA"];
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    for (const p of providers) {
+      const item = accounts[p];
+      if (!item) continue;
+      const owner = String(item.owner || "Tarik Bingo").trim().slice(0, 80);
+      const account = String(item.account || "").trim().slice(0, 80);
+      if (!account) continue;
+      await client.query(
+        `INSERT INTO payment_accounts (provider, owner, account)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (provider) DO UPDATE
+         SET owner = EXCLUDED.owner, account = EXCLUDED.account`,
+        [p, owner, account]
+      );
+    }
+    await client.query("COMMIT");
+
+    const { rows } = await pool.query(`SELECT provider, owner, account FROM payment_accounts`);
+    const saved = {};
+    for (const r of rows) saved[r.provider] = { owner: r.owner, account: r.account };
+    res.json({ ok: true, accounts: saved });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("save payment-accounts error:", err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
+  }
 });
 
 app.post("/api/session", async (req, res) => {
