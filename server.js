@@ -17,6 +17,8 @@ const MIN_WITHDRAW_ETB = 50;
 const WELCOME_BONUS_ETB = 30;
 const STAKE_PER_CARTELLA = 10;
 const MAX_CARTELLAS_PER_ROUND = 3;
+const LOBBY_SECONDS = 45;
+const MAX_CALLS = 30;
 
 const ADMIN_IDS = new Set(
   (process.env.ADMIN_IDS || "")
@@ -45,9 +47,34 @@ app.use(express.json());
 
 const bot = new TelegramBot(BOT_TOKEN, { polling: true });
 let currentRound = 1;
+let roundStartedAt = Date.now();
+let liveBalls = [];
+let liveInterval = null;
+let winnerClaimed = null;
 
 function isAdmin(userId) {
   return ADMIN_IDS.has(String(userId));
+}
+
+function startServerDrawLoop(roundId) {
+  if (liveInterval) {
+    clearInterval(liveInterval);
+    liveInterval = null;
+  }
+  const poolNums = Array.from({ length: 75 }, (_, i) => i + 1);
+  liveBalls = [];
+  winnerClaimed = null;
+
+  liveInterval = setInterval(() => {
+    if (roundId !== currentRound || winnerClaimed || liveBalls.length >= MAX_CALLS || !poolNums.length) {
+      clearInterval(liveInterval);
+      liveInterval = null;
+      return;
+    }
+    const n = poolNums.splice(Math.floor(Math.random() * poolNums.length), 1)[0];
+    const letter = n <= 15 ? "B" : n <= 30 ? "I" : n <= 45 ? "N" : n <= 60 ? "G" : "O";
+    liveBalls.push({ n, label: `${letter}-${n}` });
+  }, 2200);
 }
 
 async function initDb() {
@@ -103,6 +130,7 @@ async function initDb() {
 
   const { rows: gsRows } = await pool.query(`SELECT current_round FROM game_state WHERE id = 1`);
   currentRound = Number(gsRows[0]?.current_round || 1);
+  roundStartedAt = Date.now();
 }
 
 async function getOrCreateUser(user) {
@@ -599,6 +627,33 @@ app.post("/api/session", async (req, res) => {
   });
 });
 
+app.get("/api/round-state", async (req, res) => {
+  const elapsed = Math.floor((Date.now() - roundStartedAt) / 1000);
+  const secondsLeft = Math.max(0, LOBBY_SECONDS - elapsed);
+  const phase = secondsLeft > 0 ? "lobby" : "live";
+
+  if (phase === "live" && !liveInterval && liveBalls.length === 0 && !winnerClaimed) {
+    startServerDrawLoop(currentRound);
+  }
+
+  const { rows } = await pool.query(
+    `SELECT COUNT(*)::int AS sold FROM locked_cards WHERE round_id = $1`,
+    [currentRound]
+  );
+  const soldCount = Number(rows[0]?.sold || 0);
+  const derash = Math.round(soldCount * STAKE_PER_CARTELLA * 0.8);
+
+  res.json({
+    roundId: currentRound,
+    phase,
+    secondsLeft,
+    soldCount,
+    derash,
+    calledBalls: liveBalls,
+    winnerClaimed,
+  });
+});
+
 app.post("/api/deposit-request", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
@@ -792,6 +847,71 @@ app.post("/api/buy-cartella", async (req, res) => {
   }
 });
 
+app.post("/api/claim-bingo", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
+
+  const cardId = Number(req.body?.cardId);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: lockRows } = await client.query(
+      `SELECT user_id FROM locked_cards WHERE round_id = $1 AND card_id = $2`,
+      [currentRound, cardId]
+    );
+    if (!lockRows.length || String(lockRows[0].user_id) !== String(tgUser.id)) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "You do not own this cartella in the current round" });
+    }
+    if (winnerClaimed) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: `Round ${currentRound} already won by #${winnerClaimed.cardId}` });
+    }
+
+    const { rows: cntRows } = await client.query(
+      `SELECT COUNT(*)::int AS sold FROM locked_cards WHERE round_id = $1`,
+      [currentRound]
+    );
+    const soldCount = Number(cntRows[0]?.sold || 0);
+    const payout = Math.round(soldCount * STAKE_PER_CARTELLA * 0.8);
+
+    const { rows: uRows } = await client.query(
+      `UPDATE users SET balance_etb = balance_etb + $1 WHERE id = $2 RETURNING balance_etb`,
+      [payout, String(tgUser.id)]
+    );
+
+    winnerClaimed = { userId: String(tgUser.id), cardId, payout, roundId: currentRound };
+    if (liveInterval) {
+      clearInterval(liveInterval);
+      liveInterval = null;
+    }
+
+    const oldRound = currentRound;
+    const { rows: gsRows } = await client.query(
+      `UPDATE game_state SET current_round = current_round + 1 WHERE id = 1 RETURNING current_round`
+    );
+    currentRound = Number(gsRows[0].current_round);
+    await client.query(`DELETE FROM locked_cards WHERE round_id <= $1`, [oldRound]);
+    roundStartedAt = Date.now();
+    liveBalls = [];
+    winnerClaimed = null;
+
+    await client.query("COMMIT");
+    res.json({
+      ok: true,
+      payout,
+      balanceEtb: Number(uRows[0].balance_etb),
+      nextRoundId: currentRound,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("claim-bingo error:", err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
+  }
+});
+
 app.post("/api/next-round", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
@@ -805,6 +925,13 @@ app.post("/api/next-round", async (req, res) => {
     );
     currentRound = Number(rows[0].current_round);
     await client.query(`DELETE FROM locked_cards WHERE round_id <= $1`, [oldRound]);
+    roundStartedAt = Date.now();
+    liveBalls = [];
+    winnerClaimed = null;
+    if (liveInterval) {
+      clearInterval(liveInterval);
+      liveInterval = null;
+    }
     await client.query("COMMIT");
     res.json({ ok: true, roundId: currentRound });
   } catch (err) {
