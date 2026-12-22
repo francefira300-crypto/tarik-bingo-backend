@@ -6,12 +6,17 @@ const TelegramBot = require("node-telegram-bot-api");
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const DATABASE_URL = process.env.DATABASE_URL;
-const CHANNEL_USERNAME = process.env.CHANNEL_USERNAME || "@tar826dvnsk750";
+const rawChannel = (process.env.CHANNEL_USERNAME || "@tarikbingo").trim();
+const CHANNEL_USERNAME = rawChannel
+  ? (rawChannel.startsWith("@") ? rawChannel : `@${rawChannel}`)
+  : "@tarikbingo";
 const WEBAPP_URL = process.env.WEBAPP_URL || "https://francefira300-crypto.github.io/Tarik-Bingo/";
 const PORT = process.env.PORT || 3000;
 const MIN_DEPOSIT_ETB = 50;
 const MIN_WITHDRAW_ETB = 50;
 const WELCOME_BONUS_ETB = 30;
+const STAKE_PER_CARTELLA = 10;
+const MAX_CARTELLAS_PER_ROUND = 3;
 
 const ADMIN_IDS = new Set(
   (process.env.ADMIN_IDS || "")
@@ -720,8 +725,6 @@ app.post("/api/buy-cartella", async (req, res) => {
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
 
   const cardId = Number(req.body?.cardId);
-  const stake = 10;
-
   if (!Number.isInteger(cardId) || cardId < 1 || cardId > 400) {
     return res.status(400).json({ error: "Cartella must be between 1 and 400" });
   }
@@ -749,19 +752,28 @@ app.post("/api/buy-cartella", async (req, res) => {
       return res.status(409).json({ error: `Cartella #${cardId} is already taken by another player` });
     }
 
+    const { rows: cntRows } = await client.query(
+      `SELECT COUNT(*)::int AS cnt FROM locked_cards WHERE round_id = $1 AND user_id = $2`,
+      [currentRound, u.id]
+    );
+    if ((cntRows[0]?.cnt || 0) >= MAX_CARTELLAS_PER_ROUND) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: `Maximum ${MAX_CARTELLAS_PER_ROUND} cartellas allowed per round` });
+    }
+
     const { rows: uRows } = await client.query(
       `SELECT balance_etb FROM users WHERE id = $1 FOR UPDATE`,
       [u.id]
     );
     const curBal = Number(uRows[0]?.balance_etb || 0);
-    if (curBal < stake) {
+    if (curBal < STAKE_PER_CARTELLA) {
       await client.query("ROLLBACK");
       return res.status(400).json({ error: "Insufficient ETB balance" });
     }
 
     const { rows: updRows } = await client.query(
       `UPDATE users SET balance_etb = balance_etb - $1 WHERE id = $2 RETURNING balance_etb`,
-      [stake, u.id]
+      [STAKE_PER_CARTELLA, u.id]
     );
     await client.query(
       `INSERT INTO locked_cards (round_id, card_id, user_id) VALUES ($1, $2, $3)`,
@@ -784,17 +796,23 @@ app.post("/api/next-round", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser) return res.status(401).json({ error: "Invalid initData" });
 
+  const client = await pool.connect();
   try {
+    await client.query("BEGIN");
     const oldRound = currentRound;
-    const { rows } = await pool.query(
+    const { rows } = await client.query(
       `UPDATE game_state SET current_round = current_round + 1 WHERE id = 1 RETURNING current_round`
     );
     currentRound = Number(rows[0].current_round);
-    await pool.query(`DELETE FROM locked_cards WHERE round_id = $1`, [oldRound]);
+    await client.query(`DELETE FROM locked_cards WHERE round_id <= $1`, [oldRound]);
+    await client.query("COMMIT");
     res.json({ ok: true, roundId: currentRound });
   } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
     console.error("next-round error:", err);
     res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
   }
 });
 
