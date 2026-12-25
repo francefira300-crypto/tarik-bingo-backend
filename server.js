@@ -143,6 +143,20 @@ function verifyInitData(initData) {
   }
 }
 
+const tableCreatedAtType = new Map();
+
+async function getCreatedAtDataType(tableName) {
+  if (tableCreatedAtType.has(tableName)) return tableCreatedAtType.get(tableName);
+  const r = await pool.query(
+    `SELECT data_type FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'created_at'`,
+    [tableName]
+  );
+  const dt = r.rows[0]?.data_type || "timestamp with time zone";
+  tableCreatedAtType.set(tableName, dt);
+  return dt;
+}
+
 async function initDb() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
@@ -166,8 +180,6 @@ async function initDb() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_claimed BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_count INT NOT NULL DEFAULT 0;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_earned_etb NUMERIC(12,2) NOT NULL DEFAULT 0;
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-    ALTER TABLE users ALTER COLUMN created_at SET DEFAULT NOW();
 
     CREATE TABLE IF NOT EXISTS deposits (
       id SERIAL PRIMARY KEY,
@@ -182,8 +194,6 @@ async function initDb() {
     ALTER TABLE deposits ADD COLUMN IF NOT EXISTS amount_etb NUMERIC(12,2);
     ALTER TABLE deposits ADD COLUMN IF NOT EXISTS ref TEXT;
     ALTER TABLE deposits ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
-    ALTER TABLE deposits ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-    ALTER TABLE deposits ALTER COLUMN created_at SET DEFAULT NOW();
 
     CREATE TABLE IF NOT EXISTS withdrawals (
       id SERIAL PRIMARY KEY,
@@ -195,9 +205,6 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'pending',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-
-    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-    ALTER TABLE withdrawals ALTER COLUMN created_at SET DEFAULT NOW();
 
     CREATE TABLE IF NOT EXISTS payment_accounts (
       provider TEXT PRIMARY KEY,
@@ -214,6 +221,15 @@ async function initDb() {
     );
   `);
 
+  for (const tbl of ["users", "deposits", "withdrawals"]) {
+    const dt = await getCreatedAtDataType(tbl);
+    if (dt === "bigint") {
+      await pool.query(`ALTER TABLE ${tbl} ALTER COLUMN created_at SET DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint`);
+    } else {
+      await pool.query(`ALTER TABLE ${tbl} ALTER COLUMN created_at SET DEFAULT NOW()`);
+    }
+  }
+
   for (const [provider, val] of Object.entries(DEFAULT_ACCOUNTS)) {
     await pool.query(
       `INSERT INTO payment_accounts (provider, owner, account)
@@ -229,11 +245,20 @@ initDb().catch((e) => console.error("DB init error:", e));
 async function ensureUser(tgUser) {
   const userId = String(tgUser.id);
   const username = tgUser.username || "";
-  await pool.query(
-    `INSERT INTO users (id, username) VALUES ($1, $2)
-     ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username`,
-    [userId, username]
-  );
+  const dt = await getCreatedAtDataType("users");
+  if (dt === "bigint") {
+    await pool.query(
+      `INSERT INTO users (id, username, created_at) VALUES ($1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username`,
+      [userId, username, Date.now()]
+    );
+  } else {
+    await pool.query(
+      `INSERT INTO users (id, username) VALUES ($1, $2)
+       ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username`,
+      [userId, username]
+    );
+  }
   const res = await pool.query("SELECT * FROM users WHERE id = $1", [userId]);
   return res.rows[0];
 }
@@ -461,11 +486,18 @@ app.post("/api/deposit-request", async (req, res) => {
 
   try {
     await ensureUser(tgUser);
-    const dRes = await pool.query(
-      `INSERT INTO deposits (user_id, amount_etb, ref, status, created_at)
-       VALUES ($1, $2, $3, 'pending', NOW()) RETURNING *`,
-      [userId, amountEtb, ref]
-    );
+    const dt = await getCreatedAtDataType("deposits");
+    const dRes = dt === "bigint"
+      ? await pool.query(
+          `INSERT INTO deposits (user_id, amount_etb, ref, status, created_at)
+           VALUES ($1, $2, $3, 'pending', $4) RETURNING *`,
+          [userId, amountEtb, ref, Date.now()]
+        )
+      : await pool.query(
+          `INSERT INTO deposits (user_id, amount_etb, ref, status, created_at)
+           VALUES ($1, $2, $3, 'pending', NOW()) RETURNING *`,
+          [userId, amountEtb, ref]
+        );
     return res.json({ ok: true, deposit: dRes.rows[0] });
   } catch (e) {
     console.error("deposit-request error:", e);
@@ -581,11 +613,18 @@ app.post("/api/withdraw-request", async (req, res) => {
     const newBalance = balanceEtb - amountEtb;
     await client.query("UPDATE users SET balance_etb = $1 WHERE id = $2", [newBalance, userId]);
 
-    const wRes = await client.query(
-      `INSERT INTO withdrawals (user_id, amount_etb, provider, full_name, account, status, created_at)
-       VALUES ($1, $2, $3, $4, $5, 'pending', NOW()) RETURNING *`,
-      [userId, amountEtb, provider, fullName, account]
-    );
+    const dt = await getCreatedAtDataType("withdrawals");
+    const wRes = dt === "bigint"
+      ? await client.query(
+          `INSERT INTO withdrawals (user_id, amount_etb, provider, full_name, account, status, created_at)
+           VALUES ($1, $2, $3, $4, $5, 'pending', $6) RETURNING *`,
+          [userId, amountEtb, provider, fullName, account, Date.now()]
+        )
+      : await client.query(
+          `INSERT INTO withdrawals (user_id, amount_etb, provider, full_name, account, status, created_at)
+           VALUES ($1, $2, $3, $4, $5, 'pending', NOW()) RETURNING *`,
+          [userId, amountEtb, provider, fullName, account]
+        );
 
     await client.query("COMMIT");
     return res.json({ ok: true, balanceEtb: newBalance, withdrawal: wRes.rows[0] });
