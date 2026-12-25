@@ -637,6 +637,77 @@ app.post("/api/withdraw-request", async (req, res) => {
   }
 });
 
+app.get("/api/admin/withdrawals", async (req, res) => {
+  const initData = req.headers["x-init-data"] || "";
+  const tgUser = verifyInitData(String(initData));
+  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) {
+    return res.status(403).json({ error: "Admin only" });
+  }
+  try {
+    const r = await pool.query("SELECT * FROM withdrawals ORDER BY id DESC LIMIT 100");
+    const withdrawals = r.rows.map((w) => ({
+      id: w.id,
+      userId: w.user_id,
+      amountEtb: Number(w.amount_etb),
+      provider: w.provider,
+      fullName: w.full_name,
+      account: w.account,
+      status: w.status,
+    }));
+    return res.json({ ok: true, withdrawals });
+  } catch (e) {
+    console.error("admin/withdrawals error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
+  }
+});
+
+app.post("/api/admin/withdrawals/:id/resolve", async (req, res) => {
+  const tgUser = verifyInitData(req.body?.initData);
+  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) {
+    return res.status(403).json({ error: "Admin only" });
+  }
+  const wdId = Number(req.params.id);
+  const action = req.body?.action;
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const wRes = await client.query("SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE", [wdId]);
+    const wd = wRes.rows[0];
+    if (!wd) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Withdrawal not found" });
+    }
+    if (wd.status !== "pending") {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Already resolved" });
+    }
+
+    if (action === "approve") {
+      await client.query("UPDATE withdrawals SET status = 'approved' WHERE id = $1", [wdId]);
+    } else if (action === "reject") {
+      const amt = Number(wd.amount_etb);
+      await client.query("UPDATE withdrawals SET status = 'rejected' WHERE id = $1", [wdId]);
+      await client.query(
+        "UPDATE users SET balance_etb = COALESCE(balance_etb, 0) + $1 WHERE id = $2",
+        [amt, String(wd.user_id)]
+      );
+    } else {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Invalid action" });
+    }
+
+    await client.query("COMMIT");
+    return res.json({ ok: true, status: action === "approve" ? "approved" : "rejected" });
+  } catch (e) {
+    await client.query("ROLLBACK");
+    console.error("admin/withdrawals resolve error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
+  } finally {
+    client.release();
+  }
+});
+
 const PROMO_CODES = { TARIK20: 20, WELCOME30: 30 };
 
 app.post("/api/redeem-promo", async (req, res) => {
