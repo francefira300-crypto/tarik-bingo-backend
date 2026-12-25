@@ -158,8 +158,10 @@ async function initDb() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
-    ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited_etb NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS balance_etb NUMERIC(12,2) NOT NULL DEFAULT 0;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_balance_etb NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited_etb NUMERIC(12,2) NOT NULL DEFAULT 0;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS joined_channel BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_claimed BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_count INT NOT NULL DEFAULT 0;
@@ -173,6 +175,11 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'pending',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE deposits ADD COLUMN IF NOT EXISTS user_id TEXT;
+    ALTER TABLE deposits ADD COLUMN IF NOT EXISTS amount_etb NUMERIC(12,2);
+    ALTER TABLE deposits ADD COLUMN IF NOT EXISTS ref TEXT;
+    ALTER TABLE deposits ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 
     CREATE TABLE IF NOT EXISTS withdrawals (
       id SERIAL PRIMARY KEY,
@@ -271,7 +278,7 @@ app.post("/api/session", async (req, res) => {
     });
   } catch (e) {
     console.error("session error:", e);
-    return res.status(500).json({ error: "Server error" });
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   }
 });
 
@@ -339,9 +346,10 @@ app.post("/api/buy-cartella", async (req, res) => {
       if (String(oid) === userId) owned.push(cid);
     }
     return res.json({ ok: true, balanceEtb: newBal, bonusBalanceEtb: newBonus, owned });
-  } catch {
+  } catch (e) {
     await client.query("ROLLBACK");
-    return res.status(500).json({ error: "Server error" });
+    console.error("buy-cartella error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   } finally {
     client.release();
   }
@@ -386,9 +394,10 @@ app.post("/api/claim-bingo", async (req, res) => {
     roundState.phase = "ended";
 
     return res.json({ ok: true, payout, balanceEtb: Number(uRes.rows[0]?.balance_etb || 0) });
-  } catch {
+  } catch (e) {
     await client.query("ROLLBACK");
-    return res.status(500).json({ error: "Server error" });
+    console.error("claim-bingo error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   } finally {
     client.release();
   }
@@ -426,8 +435,9 @@ app.post("/api/admin/payment-accounts", async (req, res) => {
       }
     }
     return res.json({ ok: true });
-  } catch {
-    return res.status(500).json({ error: "Server error" });
+  } catch (e) {
+    console.error("admin/payment-accounts error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   }
 });
 
@@ -450,8 +460,9 @@ app.post("/api/deposit-request", async (req, res) => {
       [userId, amountEtb, ref]
     );
     return res.json({ ok: true, deposit: dRes.rows[0] });
-  } catch {
-    return res.status(500).json({ error: "Server error" });
+  } catch (e) {
+    console.error("deposit-request error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   }
 });
 
@@ -469,12 +480,12 @@ app.get("/api/admin/deposits", async (req, res) => {
       status: d.status,
     }));
     return res.json({ ok: true, deposits });
-  } catch {
-    return res.status(500).json({ error: "Server error" });
+  } catch (e) {
+    console.error("admin/deposits error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   }
 });
 
-// 100% of deposit goes to Main Balance (balance_etb) ONLY — 0% to bonus_balance_etb
 app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) return res.status(403).json({ error: "Admin only" });
@@ -508,9 +519,10 @@ app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
 
     await client.query("COMMIT");
     return res.json({ ok: true, status: action === "approve" ? "approved" : "rejected" });
-  } catch {
+  } catch (e) {
     await client.query("ROLLBACK");
-    return res.status(500).json({ error: "Server error" });
+    console.error("admin/deposits resolve error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   } finally {
     client.release();
   }
@@ -570,9 +582,10 @@ app.post("/api/withdraw-request", async (req, res) => {
 
     await client.query("COMMIT");
     return res.json({ ok: true, balanceEtb: newBalance, withdrawal: wRes.rows[0] });
-  } catch {
+  } catch (e) {
     await client.query("ROLLBACK");
-    return res.status(500).json({ error: "Server error" });
+    console.error("withdraw-request error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   } finally {
     client.release();
   }
@@ -609,9 +622,10 @@ app.post("/api/redeem-promo", async (req, res) => {
       balanceEtb: Number(uRes.rows[0]?.balance_etb || 0),
       bonusBalanceEtb: Number(uRes.rows[0]?.bonus_balance_etb || 0),
     });
-  } catch {
+  } catch (e) {
     await client.query("ROLLBACK");
-    return res.status(500).json({ error: "Server error" });
+    console.error("redeem-promo error:", e);
+    return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
   } finally {
     client.release();
   }
