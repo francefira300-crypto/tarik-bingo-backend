@@ -43,16 +43,15 @@ const BINGO_LINES = [
   [0, 6, 12, 18, 24], [4, 8, 12, 16, 20],
 ];
 
-// In-memory live round state
 let roundState = {
   roundId: 1,
-  phase: "buying", // buying | live | ended
+  phase: "buying",
   secondsLeft: BUY_SECONDS,
   calledBalls: [],
   availableBalls: [],
   lastCallAt: 0,
   winnerClaimed: null,
-  locked: new Map(), // cardId -> userId
+  locked: new Map(),
 };
 
 function makeShuffledBalls() {
@@ -102,7 +101,6 @@ function startNewRound(nextId) {
 
 startNewRound(1);
 
-// Game loop ticker (every 1s)
 setInterval(() => {
   if (roundState.phase === "buying") {
     roundState.secondsLeft -= 1;
@@ -237,7 +235,6 @@ async function getApprovedDepositsTotal(client, userId) {
 
 app.get("/", (_req, res) => res.json({ ok: true, service: "tarik-bingo-backend" }));
 
-// 1. Session
 app.post("/api/session", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser?.id) return res.status(401).json({ error: "Invalid Telegram initData" });
@@ -278,7 +275,6 @@ app.post("/api/session", async (req, res) => {
   }
 });
 
-// 2. Round state
 app.get("/api/round-state", (_req, res) => {
   const soldCount = roundState.locked.size;
   const derash = Math.round(soldCount * STAKE_PER_CARTELLA * 0.8);
@@ -293,7 +289,6 @@ app.get("/api/round-state", (_req, res) => {
   });
 });
 
-// 3. Buy cartella
 app.post("/api/buy-cartella", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser?.id) return res.status(401).json({ error: "Invalid Telegram initData" });
@@ -343,8 +338,8 @@ app.post("/api/buy-cartella", async (req, res) => {
     for (const [cid, oid] of roundState.locked.entries()) {
       if (String(oid) === userId) owned.push(cid);
     }
-    return res.json({ ok: true, balanceEtb: newBal, owned });
-  } catch (e) {
+    return res.json({ ok: true, balanceEtb: newBal, bonusBalanceEtb: newBonus, owned });
+  } catch {
     await client.query("ROLLBACK");
     return res.status(500).json({ error: "Server error" });
   } finally {
@@ -352,7 +347,6 @@ app.post("/api/buy-cartella", async (req, res) => {
   }
 });
 
-// 4. Claim bingo
 app.post("/api/claim-bingo", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser?.id) return res.status(401).json({ error: "Invalid Telegram initData" });
@@ -388,20 +382,11 @@ app.post("/api/claim-bingo", async (req, res) => {
     );
     await client.query("COMMIT");
 
-    roundState.winnerClaimed = {
-      roundId: roundState.roundId,
-      cardId,
-      userId,
-      payout,
-    };
+    roundState.winnerClaimed = { roundId: roundState.roundId, cardId, userId, payout };
     roundState.phase = "ended";
 
-    return res.json({
-      ok: true,
-      payout,
-      balanceEtb: Number(uRes.rows[0]?.balance_etb || 0),
-    });
-  } catch (e) {
+    return res.json({ ok: true, payout, balanceEtb: Number(uRes.rows[0]?.balance_etb || 0) });
+  } catch {
     await client.query("ROLLBACK");
     return res.status(500).json({ error: "Server error" });
   } finally {
@@ -409,34 +394,25 @@ app.post("/api/claim-bingo", async (req, res) => {
   }
 });
 
-// 5. Next round
-app.post("/api/next-round", (req, res) => {
-  if (roundState.phase === "ended") {
-    startNewRound(roundState.roundId + 1);
-  }
+app.post("/api/next-round", (_req, res) => {
+  if (roundState.phase === "ended") startNewRound(roundState.roundId + 1);
   return res.json({ ok: true, roundId: roundState.roundId });
 });
 
-// 6. Payment accounts (public GET)
 app.get("/api/payment-accounts", async (_req, res) => {
   try {
     const r = await pool.query("SELECT provider, owner, account FROM payment_accounts");
     const accounts = {};
-    for (const row of r.rows) {
-      accounts[row.provider] = { owner: row.owner, account: row.account };
-    }
+    for (const row of r.rows) accounts[row.provider] = { owner: row.owner, account: row.account };
     return res.json({ ok: true, accounts });
   } catch {
     return res.json({ ok: true, accounts: DEFAULT_ACCOUNTS });
   }
 });
 
-// 7. Admin update payment accounts
 app.post("/api/admin/payment-accounts", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
-  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) {
-    return res.status(403).json({ error: "Admin only" });
-  }
+  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) return res.status(403).json({ error: "Admin only" });
   const accounts = req.body?.accounts || {};
   try {
     for (const p of ["TeleBirr", "CBE Birr", "M-PESA"]) {
@@ -455,7 +431,6 @@ app.post("/api/admin/payment-accounts", async (req, res) => {
   }
 });
 
-// 8. Deposit request
 app.post("/api/deposit-request", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser?.id) return res.status(401).json({ error: "Invalid Telegram initData" });
@@ -480,13 +455,10 @@ app.post("/api/deposit-request", async (req, res) => {
   }
 });
 
-// 9. Admin list deposits
 app.get("/api/admin/deposits", async (req, res) => {
   const initData = req.headers["x-init-data"] || "";
   const tgUser = verifyInitData(String(initData));
-  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) {
-    return res.status(403).json({ error: "Admin only" });
-  }
+  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) return res.status(403).json({ error: "Admin only" });
   try {
     const r = await pool.query("SELECT * FROM deposits ORDER BY id DESC LIMIT 100");
     const deposits = r.rows.map((d) => ({
@@ -502,12 +474,10 @@ app.get("/api/admin/deposits", async (req, res) => {
   }
 });
 
-// 10. Admin resolve deposit (approve updates balance_etb + total_deposited_etb)
+// 100% of deposit goes to Main Balance (balance_etb) ONLY — 0% to bonus_balance_etb
 app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
-  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) {
-    return res.status(403).json({ error: "Admin only" });
-  }
+  if (!tgUser?.id || !ADMIN_IDS.has(String(tgUser.id))) return res.status(403).json({ error: "Admin only" });
   const depId = Number(req.params.id);
   const action = req.body?.action;
 
@@ -516,23 +486,18 @@ app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
     await client.query("BEGIN");
     const dRes = await client.query("SELECT * FROM deposits WHERE id = $1 FOR UPDATE", [depId]);
     const dep = dRes.rows[0];
-    if (!dep) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "Deposit not found" });
-    }
-    if (dep.status !== "pending") {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ error: "Already resolved" });
-    }
+    if (!dep) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Deposit not found" }); }
+    if (dep.status !== "pending") { await client.query("ROLLBACK"); return res.status(400).json({ error: "Already resolved" }); }
 
     if (action === "approve") {
+      const amt = Number(dep.amount_etb);
       await client.query("UPDATE deposits SET status = 'approved' WHERE id = $1", [depId]);
       await client.query(
         `UPDATE users
          SET balance_etb = COALESCE(balance_etb, 0) + $1,
              total_deposited_etb = COALESCE(total_deposited_etb, 0) + $1
          WHERE id = $2`,
-        [Number(dep.amount_etb), String(dep.user_id)]
+        [amt, String(dep.user_id)]
       );
     } else if (action === "reject") {
       await client.query("UPDATE deposits SET status = 'rejected' WHERE id = $1", [depId]);
@@ -551,7 +516,6 @@ app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
   }
 });
 
-// 11. Withdraw request (MIN 50 ETB approved deposit + Main Balance only)
 app.post("/api/withdraw-request", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
   if (!tgUser?.id) return res.status(401).json({ error: "Invalid Telegram initData" });
@@ -565,19 +529,14 @@ app.post("/api/withdraw-request", async (req, res) => {
   if (!Number.isFinite(amountEtb) || amountEtb < MIN_WITHDRAW_ETB) {
     return res.status(400).json({ error: `Minimum withdrawal is ${MIN_WITHDRAW_ETB} ETB.` });
   }
-  if (!provider || !fullName || !account) {
-    return res.status(400).json({ error: "Missing withdrawal details." });
-  }
+  if (!provider || !fullName || !account) return res.status(400).json({ error: "Missing withdrawal details." });
 
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     const uRes = await client.query("SELECT * FROM users WHERE id = $1 FOR UPDATE", [userId]);
     const user = uRes.rows[0];
-    if (!user) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "User not found" });
-    }
+    if (!user) { await client.query("ROLLBACK"); return res.status(404).json({ error: "User not found" }); }
 
     const approvedFromTable = await getApprovedDepositsTotal(client, userId);
     const totalDepositedEtb = Math.max(Number(user.total_deposited_etb || 0), approvedFromTable);
@@ -585,7 +544,7 @@ app.post("/api/withdraw-request", async (req, res) => {
     if (totalDepositedEtb < MIN_DEPOSIT_FOR_WITHDRAW) {
       await client.query("ROLLBACK");
       return res.status(400).json({
-        error: `Withdraw gochuuf jalqaba yoo xiqqaate ${MIN_DEPOSIT_FOR_WITHDRAW} ETB deposit (approved) gochuu qabda.`,
+        error: `First deposit required (min ${MIN_DEPOSIT_FOR_WITHDRAW} ETB) before withdrawing.`,
       });
     }
 
@@ -596,7 +555,7 @@ app.post("/api/withdraw-request", async (req, res) => {
     if (amountEtb > mainBalanceEtb) {
       await client.query("ROLLBACK");
       return res.status(400).json({
-        error: `Insufficient Main Balance (${mainBalanceEtb.toFixed(2)} ETB). Bonus balance cannot be withdrawn directly.`,
+        error: `Insufficient Main Balance (${mainBalanceEtb.toFixed(2)} ETB). Bonus balance cannot be withdrawn.`,
       });
     }
 
@@ -605,17 +564,12 @@ app.post("/api/withdraw-request", async (req, res) => {
 
     const wRes = await client.query(
       `INSERT INTO withdrawals (user_id, amount_etb, provider, full_name, account, status)
-       VALUES ($1, $2, $3, $4, $5, 'pending')
-       RETURNING *`,
+       VALUES ($1, $2, $3, $4, $5, 'pending') RETURNING *`,
       [userId, amountEtb, provider, fullName, account]
     );
 
     await client.query("COMMIT");
-    return res.json({
-      ok: true,
-      balanceEtb: newBalance,
-      withdrawal: wRes.rows[0],
-    });
+    return res.json({ ok: true, balanceEtb: newBalance, withdrawal: wRes.rows[0] });
   } catch {
     await client.query("ROLLBACK");
     return res.status(500).json({ error: "Server error" });
@@ -624,11 +578,7 @@ app.post("/api/withdraw-request", async (req, res) => {
   }
 });
 
-// 12. Promo code redemption
-const PROMO_CODES = {
-  TARIK20: 20,
-  WELCOME30: 30,
-};
+const PROMO_CODES = { TARIK20: 20, WELCOME30: 30 };
 
 app.post("/api/redeem-promo", async (req, res) => {
   const tgUser = verifyInitData(req.body?.initData);
@@ -636,39 +586,28 @@ app.post("/api/redeem-promo", async (req, res) => {
   const userId = String(tgUser.id);
   const code = String(req.body?.code || "").trim().toUpperCase();
   const reward = PROMO_CODES[code];
-
   if (!reward) return res.status(400).json({ error: "Invalid promo code." });
 
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const chk = await client.query(
-      "SELECT 1 FROM promo_redemptions WHERE user_id = $1 AND code = $2",
-      [userId, code]
-    );
-    if (chk.rowCount > 0) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ error: "Promo code already redeemed." });
-    }
+    const chk = await client.query("SELECT 1 FROM promo_redemptions WHERE user_id = $1 AND code = $2", [userId, code]);
+    if (chk.rowCount > 0) { await client.query("ROLLBACK"); return res.status(400).json({ error: "Promo code already redeemed." }); }
 
-    await client.query(
-      "INSERT INTO promo_redemptions (user_id, code, reward_etb) VALUES ($1, $2, $3)",
-      [userId, code, reward]
-    );
+    await client.query("INSERT INTO promo_redemptions (user_id, code, reward_etb) VALUES ($1, $2, $3)", [userId, code, reward]);
     const uRes = await client.query(
       `UPDATE users
        SET balance_etb = COALESCE(balance_etb, 0) + $1,
            bonus_balance_etb = COALESCE(bonus_balance_etb, 0) + $1
-       WHERE id = $2
-       RETURNING balance_etb`,
+       WHERE id = $2 RETURNING balance_etb, bonus_balance_etb`,
       [reward, userId]
     );
-
     await client.query("COMMIT");
     return res.json({
       ok: true,
       rewardEtb: reward,
       balanceEtb: Number(uRes.rows[0]?.balance_etb || 0),
+      bonusBalanceEtb: Number(uRes.rows[0]?.bonus_balance_etb || 0),
     });
   } catch {
     await client.query("ROLLBACK");
