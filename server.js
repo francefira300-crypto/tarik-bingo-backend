@@ -166,6 +166,8 @@ async function initDb() {
     ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_claimed BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_count INT NOT NULL DEFAULT 0;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_earned_etb NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+    ALTER TABLE users ALTER COLUMN created_at SET DEFAULT NOW();
 
     CREATE TABLE IF NOT EXISTS deposits (
       id SERIAL PRIMARY KEY,
@@ -180,6 +182,8 @@ async function initDb() {
     ALTER TABLE deposits ADD COLUMN IF NOT EXISTS amount_etb NUMERIC(12,2);
     ALTER TABLE deposits ADD COLUMN IF NOT EXISTS ref TEXT;
     ALTER TABLE deposits ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+    ALTER TABLE deposits ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+    ALTER TABLE deposits ALTER COLUMN created_at SET DEFAULT NOW();
 
     CREATE TABLE IF NOT EXISTS withdrawals (
       id SERIAL PRIMARY KEY,
@@ -191,6 +195,9 @@ async function initDb() {
       status TEXT NOT NULL DEFAULT 'pending',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+    ALTER TABLE withdrawals ALTER COLUMN created_at SET DEFAULT NOW();
 
     CREATE TABLE IF NOT EXISTS payment_accounts (
       provider TEXT PRIMARY KEY,
@@ -455,8 +462,8 @@ app.post("/api/deposit-request", async (req, res) => {
   try {
     await ensureUser(tgUser);
     const dRes = await pool.query(
-      `INSERT INTO deposits (user_id, amount_etb, ref, status)
-       VALUES ($1, $2, $3, 'pending') RETURNING *`,
+      `INSERT INTO deposits (user_id, amount_etb, ref, status, created_at)
+       VALUES ($1, $2, $3, 'pending', NOW()) RETURNING *`,
       [userId, amountEtb, ref]
     );
     return res.json({ ok: true, deposit: dRes.rows[0] });
@@ -575,8 +582,8 @@ app.post("/api/withdraw-request", async (req, res) => {
     await client.query("UPDATE users SET balance_etb = $1 WHERE id = $2", [newBalance, userId]);
 
     const wRes = await client.query(
-      `INSERT INTO withdrawals (user_id, amount_etb, provider, full_name, account, status)
-       VALUES ($1, $2, $3, $4, $5, 'pending') RETURNING *`,
+      `INSERT INTO withdrawals (user_id, amount_etb, provider, full_name, account, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'pending', NOW()) RETURNING *`,
       [userId, amountEtb, provider, fullName, account]
     );
 
