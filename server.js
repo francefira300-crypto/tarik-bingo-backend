@@ -43,6 +43,19 @@ const BINGO_LINES = [
   [0, 6, 12, 18, 24], [4, 8, 12, 16, 20],
 ];
 
+async function sendTelegramMessage(chatId, text) {
+  if (!BOT_TOKEN || !chatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: String(chatId), text }),
+    });
+  } catch (e) {
+    console.error("Telegram sendMessage error:", e);
+  }
+}
+
 let roundState = {
   roundId: 1,
   phase: "buying",
@@ -498,7 +511,20 @@ app.post("/api/deposit-request", async (req, res) => {
            VALUES ($1, $2, $3, 'pending', NOW()) RETURNING *`,
           [userId, amountEtb, ref]
         );
-    return res.json({ ok: true, deposit: dRes.rows[0] });
+
+    const dep = dRes.rows[0];
+    for (const adminId of ADMIN_IDS) {
+      await sendTelegramMessage(
+        adminId,
+        `📥 New Deposit #${dep.id}\nUser: ${userId}\nAmount: ${amountEtb} ETB\nRef/SMS: ${ref || "N/A"}`
+      );
+    }
+    await sendTelegramMessage(
+      userId,
+      `⏳ Your deposit #${dep.id} (${amountEtb} ETB) is pending admin approval.`
+    );
+
+    return res.json({ ok: true, deposit: dep });
   } catch (e) {
     console.error("deposit-request error:", e);
     return res.status(500).json({ error: `Server error: ${e.message || "DB error"}` });
@@ -539,16 +565,18 @@ app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
     if (!dep) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Deposit not found" }); }
     if (dep.status !== "pending") { await client.query("ROLLBACK"); return res.status(400).json({ error: "Already resolved" }); }
 
+    let newBal = null;
     if (action === "approve") {
       const amt = Number(dep.amount_etb);
       await client.query("UPDATE deposits SET status = 'approved' WHERE id = $1", [depId]);
-      await client.query(
+      const uRes = await client.query(
         `UPDATE users
          SET balance_etb = COALESCE(balance_etb, 0) + $1,
              total_deposited_etb = COALESCE(total_deposited_etb, 0) + $1
-         WHERE id = $2`,
+         WHERE id = $2 RETURNING balance_etb`,
         [amt, String(dep.user_id)]
       );
+      newBal = Number(uRes.rows[0]?.balance_etb || 0);
     } else if (action === "reject") {
       await client.query("UPDATE deposits SET status = 'rejected' WHERE id = $1", [depId]);
     } else {
@@ -557,6 +585,19 @@ app.post("/api/admin/deposits/:id/resolve", async (req, res) => {
     }
 
     await client.query("COMMIT");
+
+    if (action === "approve") {
+      await sendTelegramMessage(
+        dep.user_id,
+        `✅ Your deposit #${depId} (${Number(dep.amount_etb)} ETB) has been approved! New balance: ${newBal} ETB.`
+      );
+    } else {
+      await sendTelegramMessage(
+        dep.user_id,
+        `❌ Your deposit #${depId} (${Number(dep.amount_etb)} ETB) was rejected.`
+      );
+    }
+
     return res.json({ ok: true, status: action === "approve" ? "approved" : "rejected" });
   } catch (e) {
     await client.query("ROLLBACK");
@@ -627,7 +668,20 @@ app.post("/api/withdraw-request", async (req, res) => {
         );
 
     await client.query("COMMIT");
-    return res.json({ ok: true, balanceEtb: newBalance, withdrawal: wRes.rows[0] });
+
+    const wd = wRes.rows[0];
+    for (const adminId of ADMIN_IDS) {
+      await sendTelegramMessage(
+        adminId,
+        `💸 New Withdrawal #${wd.id}\nUser: ${userId}\nAmount: ${amountEtb} ETB\n${provider} • ${fullName} • ${account}`
+      );
+    }
+    await sendTelegramMessage(
+      userId,
+      `⏳ Your withdrawal #${wd.id} (${amountEtb} ETB via ${provider}) is pending admin approval.`
+    );
+
+    return res.json({ ok: true, balanceEtb: newBalance, withdrawal: wd });
   } catch (e) {
     await client.query("ROLLBACK");
     console.error("withdraw-request error:", e);
@@ -683,21 +737,36 @@ app.post("/api/admin/withdrawals/:id/resolve", async (req, res) => {
       return res.status(400).json({ error: "Already resolved" });
     }
 
+    let refundedBal = null;
     if (action === "approve") {
       await client.query("UPDATE withdrawals SET status = 'approved' WHERE id = $1", [wdId]);
     } else if (action === "reject") {
       const amt = Number(wd.amount_etb);
       await client.query("UPDATE withdrawals SET status = 'rejected' WHERE id = $1", [wdId]);
-      await client.query(
-        "UPDATE users SET balance_etb = COALESCE(balance_etb, 0) + $1 WHERE id = $2",
+      const uRes = await client.query(
+        "UPDATE users SET balance_etb = COALESCE(balance_etb, 0) + $1 WHERE id = $2 RETURNING balance_etb",
         [amt, String(wd.user_id)]
       );
+      refundedBal = Number(uRes.rows[0]?.balance_etb || 0);
     } else {
       await client.query("ROLLBACK");
       return res.status(400).json({ error: "Invalid action" });
     }
 
     await client.query("COMMIT");
+
+    if (action === "approve") {
+      await sendTelegramMessage(
+        wd.user_id,
+        `✅ Your withdrawal #${wdId} (${Number(wd.amount_etb)} ETB via ${wd.provider}) has been approved and sent.`
+      );
+    } else {
+      await sendTelegramMessage(
+        wd.user_id,
+        `❌ Your withdrawal #${wdId} (${Number(wd.amount_etb)} ETB) was rejected. Amount refunded. Balance: ${refundedBal} ETB.`
+      );
+    }
+
     return res.json({ ok: true, status: action === "approve" ? "approved" : "rejected" });
   } catch (e) {
     await client.query("ROLLBACK");
